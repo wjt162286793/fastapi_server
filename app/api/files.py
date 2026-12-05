@@ -6,12 +6,12 @@ from pathlib import Path
 
 import aiofiles
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import request_data
 from app.config import settings
-from app.core.auth import AuthFailure, authenticate
+from app.core.auth import AuthFailure, authenticate, auth_dependency
 from app.core.db import execute, fetch_one, get_db
 
 
@@ -95,6 +95,7 @@ async def upload_file(
     filename: str | None = Form(default=None),
     extension: str | None = Form(default=None),
     hash: str | None = Form(default=None),
+    auth=Depends(auth_dependency("bigdata")),
     db: AsyncSession = Depends(get_db),
 ):
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
@@ -157,6 +158,8 @@ async def upload_chunk(
     total_chunks: int = Form(...),
     filename: str = Form(default=""),
     chunk: UploadFile = File(...),
+    auth=Depends(auth_dependency("bigdata")),
+    db: AsyncSession = Depends(get_db),
 ):
     """Append a single chunk to the in-progress upload file (native chunked upload)."""
     safe_id = safe_upload_id(upload_id)
@@ -192,7 +195,11 @@ async def upload_chunk(
 
 
 @router.post("/complete-upload")
-async def complete_upload(request: Request, db: AsyncSession = Depends(get_db)):
+async def complete_upload(
+    request: Request,
+    auth=Depends(auth_dependency("bigdata")),
+    db: AsyncSession = Depends(get_db),
+):
     """Finalize a chunked upload: compute hash, store metadata, register in DB, dedupe."""
     body = await request_data(request)
     safe_id = safe_upload_id(str(body.get("upload_id") or ""))
@@ -285,3 +292,35 @@ async def complete_upload(request: Request, db: AsyncSession = Depends(get_db)):
 
     saved = await fetch_one(db, "SELECT * FROM file_table WHERE hash = ? LIMIT 1", [file_hash])
     return {"code": 200, "msg": "success", "data": {**(saved or {}), "duplicate": False}}
+
+
+async def uploaded_file_response(tus_id: str, db: AsyncSession):
+    safe_id = safe_upload_id(tus_id)
+    if not safe_id:
+        return JSONResponse(status_code=404, content={"code": 404, "msg": "file not found"})
+    row = await fetch_one(db, "SELECT name FROM file_table WHERE tus_id = ? LIMIT 1", [safe_id])
+    file_path = settings.upload_dir / safe_id
+    if not row or not file_path.is_file():
+        return JSONResponse(status_code=404, content={"code": 404, "msg": "file not found"})
+    return FileResponse(file_path, filename=Path(str(row.get("name") or safe_id)).name)
+
+
+@router.get("/download/{tus_id}")
+async def download_uploaded_file(
+    tus_id: str,
+    auth=Depends(auth_dependency("bigdata")),
+    db: AsyncSession = Depends(get_db),
+):
+    return await uploaded_file_response(tus_id, db)
+
+
+@router.post("/download/{tus_id}")
+async def download_uploaded_file_form(
+    tus_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    body = await request_data(request)
+    token = str(body.get("token") or "").strip()
+    await authenticate(f"Bearer {token}" if token else None, db, "bigdata")
+    return await uploaded_file_response(tus_id, db)

@@ -116,17 +116,24 @@ TOOL_DEFINITIONS = [
 ]
 
 
-async def run_tool(db: AsyncSession, name: str, args: dict[str, Any]):
+async def run_tool(db: AsyncSession, name: str, args: dict[str, Any], account: str):
     if name == "get_order":
         order_id = str(args.get("id") or "").strip()
         if not order_id:
             return {"ok": False, "error": "缺少订单ID"}
-        order = await fetch_one(db, "SELECT * FROM pay_table WHERE id = ? LIMIT 1", [order_id])
+        order = await fetch_one(
+            db,
+            "SELECT * FROM pay_table WHERE id = ? AND user_from = ? LIMIT 1",
+            [order_id, account],
+        )
         return {"ok": True, "data": order} if order else {"ok": False, "error": "订单不存在"}
     if name == "get_order_history":
-        account = args.get("account")
         sql = "SELECT id,pay_type,to_type,to_value,get_type,get_value,status,create_time,end_time FROM pay_table"
-        rows = await fetch_all(db, sql + (" WHERE user_from = ? ORDER BY create_time DESC LIMIT 50" if account else " ORDER BY create_time DESC LIMIT 50"), [account] if account else [])
+        rows = await fetch_all(
+            db,
+            sql + " WHERE user_from = ? ORDER BY create_time DESC LIMIT 50",
+            [account],
+        )
         return {"ok": True, "data": rows}
     if name in {"get_kline", "get_ticker"}:
         symbol, interval = str(args.get("symbol") or "BTCUSDT").upper(), str(args.get("interval") or "15m")
@@ -156,7 +163,11 @@ async def run_tool(db: AsyncSession, name: str, args: dict[str, Any]):
 
 
 @assistant_router.post("/chat")
-async def assistant_chat(request: Request, db: AsyncSession = Depends(get_db)):
+async def assistant_chat(
+    request: Request,
+    auth=Depends(auth_dependency("aisystem")),
+    db: AsyncSession = Depends(get_db),
+):
     body = await request_data(request)
     message = str(body.get("message") or "").strip()
     if not message:
@@ -188,7 +199,7 @@ async def assistant_chat(request: Request, db: AsyncSession = Depends(get_db)):
             for call in assistant_message.tool_calls:
                 try:
                     args = json.loads(call.function.arguments or "{}")
-                    result = await run_tool(db, call.function.name, args)
+                    result = await run_tool(db, call.function.name, args, auth[0]["account"])
                 except Exception:
                     await db.rollback()
                     result = {"ok": False, "error": "工具执行失败"}

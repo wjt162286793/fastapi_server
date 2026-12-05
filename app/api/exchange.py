@@ -122,6 +122,23 @@ async def symbols():
     return {"code": 200, "msg": "success", "data": list(base_prices)}
 
 
+@protected.get("/market/rates")
+async def market_rates():
+    # This exchange app uses demo market prices; USD is treated as USDT.
+    cny_per_unit = {"CNY": 1.0, "USD": 7.13}
+    cny_per_unit.update({
+        symbol.removesuffix("USDT"): price * cny_per_unit["USD"]
+        for symbol, price in base_prices.items()
+    })
+    data = [
+        {"from": source, "to": target, "rate": round(source_value / target_value, 10)}
+        for source, source_value in cny_per_unit.items()
+        for target, target_value in cny_per_unit.items()
+        if source != target
+    ]
+    return {"code": 200, "msg": "success", "data": data}
+
+
 @protected.get("/market/kline")
 async def kline(
     symbol: str = "BTCUSDT",
@@ -177,6 +194,95 @@ async def ticker(symbol: str = "BTCUSDT", interval: str = "15m", db: AsyncSessio
         return JSONResponse(status_code=500, content={"code": 7508, "msg": "行情数据获取失败"})
 
 
+@protected.get("/market/overview")
+async def market_overview(db: AsyncSession = Depends(get_db)):
+    try:
+        data = []
+        for symbol in base_prices:
+            result = await ticker(symbol=symbol, interval="15m", db=db)
+            if isinstance(result, JSONResponse):
+                return result
+            if result.get("code") != 200:
+                return result
+            quote = result["data"]
+            data.append({
+                "symbol": symbol,
+                "price": quote["close"],
+                "changePct": quote["changePct"],
+                "volume": quote["volume"],
+                "marketValue": None,
+            })
+        return {"code": 200, "msg": "success", "data": data}
+    except Exception:
+        await db.rollback()
+        return JSONResponse(status_code=500, content={"code": 7509, "msg": "市场行情获取失败"})
+
+
+@protected.get("/account/orderbook")
+async def account_orderbook(symbol: str = "BTCUSDT", db: AsyncSession = Depends(get_db)):
+    symbol = symbol.upper()
+    if symbol not in base_prices:
+        return {"code": 7201, "msg": "交易对不支持"}
+    try:
+        quote = await ticker(symbol=symbol, interval="15m", db=db)
+        if isinstance(quote, JSONResponse):
+            return quote
+        if quote.get("code") != 200:
+            return quote
+
+        mid_price = float(quote["data"]["close"])
+        seed = sum((index + 1) * ord(char) for index, char in enumerate(symbol))
+        ask_random = random.Random(seed)
+        bid_random = random.Random(seed + 1)
+        spread = mid_price * 0.0001
+        step = mid_price * 0.0005
+        asks = [
+            {
+                "price": round(mid_price + spread + step * level, 8),
+                "amount": round(ask_random.uniform(0.001, 0.25), 6),
+            }
+            for level in range(10)
+        ]
+        bids = [
+            {
+                "price": round(mid_price - spread - step * level, 8),
+                "amount": round(bid_random.uniform(0.001, 0.25), 6),
+            }
+            for level in range(10)
+        ]
+        return {
+            "code": 200,
+            "msg": "success",
+            "data": {
+                "symbol": symbol,
+                "midPrice": round(mid_price, 8),
+                "source": "demo",
+                "asks": asks,
+                "bids": bids,
+            },
+        }
+    except Exception:
+        await db.rollback()
+        return JSONResponse(status_code=500, content={"code": 7510, "msg": "订单簿数据获取失败"})
+
+
+@protected.get("/account/assets")
+async def account_assets():
+    return {"code": 200, "msg": "success", "data": []}
+
+
+@protected.get("/account/orders")
+async def account_orders(status: str = "open"):
+    return {"code": 200, "msg": "success", "data": []}
+
+
+@protected.get("/pay/merchants")
+async def otc_merchants(side: str = "buy"):
+    if side not in pay_types:
+        return {"code": 7101, "msg": "交易方向无效"}
+    return {"code": 200, "msg": "success", "data": []}
+
+
 @protected.post("/pay/createBuy")
 async def create_buy(request: Request, auth=Depends(exchange_auth), db: AsyncSession = Depends(get_db)):
     body = await request_data(request)
@@ -205,16 +311,20 @@ async def create_buy(request: Request, auth=Depends(exchange_auth), db: AsyncSes
         return JSONResponse(status_code=500, content={"code": 7501, "msg": "创建交易失败"})
 
 
-async def get_order(db: AsyncSession, order_id: str):
-    return await fetch_one(db, "SELECT * FROM pay_table WHERE id = ? LIMIT 1", [order_id])
+async def get_order(db: AsyncSession, order_id: str, account: str):
+    return await fetch_one(
+        db,
+        "SELECT * FROM pay_table WHERE id = ? AND user_from = ? LIMIT 1",
+        [order_id, account],
+    )
 
 
 @protected.get("/pay/buyInfo")
-async def buy_info(id: str | None = None, db: AsyncSession = Depends(get_db)):
+async def buy_info(id: str | None = None, auth=Depends(exchange_auth), db: AsyncSession = Depends(get_db)):
     if not id:
         return {"code": 7104, "msg": "缺少订单ID"}
     try:
-        order = await get_order(db, id)
+        order = await get_order(db, id, auth[0]["account"])
         return {"code": 200, "msg": "success", "data": order} if order else {"code": 7105, "msg": "订单不存在"}
     except Exception:
         await db.rollback()
@@ -222,7 +332,7 @@ async def buy_info(id: str | None = None, db: AsyncSession = Depends(get_db)):
 
 
 @protected.post("/pay/order")
-async def place_order(request: Request, db: AsyncSession = Depends(get_db)):
+async def place_order(request: Request, auth=Depends(exchange_auth), db: AsyncSession = Depends(get_db)):
     body = await request_data(request)
     order_id, pay_from = body.get("id"), body.get("pay_from")
     if not order_id:
@@ -230,12 +340,17 @@ async def place_order(request: Request, db: AsyncSession = Depends(get_db)):
     if pay_from not in pay_channels:
         return {"code": 7106, "msg": "支付方式无效"}
     try:
-        order = await get_order(db, str(order_id))
+        account = auth[0]["account"]
+        order = await get_order(db, str(order_id), account)
         if not order:
             return {"code": 7105, "msg": "订单不存在"}
         if order["status"] in {"cancel", "success"}:
             return {"code": 7107, "msg": "订单状态不可下单"}
-        await execute(db, "UPDATE pay_table SET pay_from = ?, pay_with = ?, status = 'pending' WHERE id = ?", [pay_from, body.get("pay_with") or "", order_id])
+        await execute(
+            db,
+            "UPDATE pay_table SET pay_from = ?, pay_with = ?, status = 'pending' WHERE id = ? AND user_from = ?",
+            [pay_from, body.get("pay_with") or "", order_id, account],
+        )
         return {"code": 200, "msg": "success"}
     except Exception:
         await db.rollback()
@@ -243,17 +358,18 @@ async def place_order(request: Request, db: AsyncSession = Depends(get_db)):
 
 
 @protected.get("/pay/cancelOrder")
-async def cancel_order(id: str | None = None, db: AsyncSession = Depends(get_db)):
+async def cancel_order(id: str | None = None, auth=Depends(exchange_auth), db: AsyncSession = Depends(get_db)):
     if not id:
         return {"code": 7104, "msg": "缺少订单ID"}
     try:
-        order = await get_order(db, id)
+        account = auth[0]["account"]
+        order = await get_order(db, id, account)
         if not order:
             return {"code": 7105, "msg": "订单不存在"}
         if order["status"] == "success":
             return {"code": 7108, "msg": "支付成功订单不可取消"}
-        await execute(db, "UPDATE pay_table SET status = 'cancel', end_time = NOW() WHERE id = ?", [id])
-        return {"code": 200, "msg": "success", "data": await get_order(db, id)}
+        await execute(db, "UPDATE pay_table SET status = 'cancel', end_time = NOW() WHERE id = ? AND user_from = ?", [id, account])
+        return {"code": 200, "msg": "success", "data": await get_order(db, id, account)}
     except Exception:
         await db.rollback()
         return JSONResponse(status_code=500, content={"code": 7504, "msg": "取消订单失败"})
@@ -275,20 +391,25 @@ async def pay_history(auth=Depends(exchange_auth), db: AsyncSession = Depends(ge
 
 
 @protected.post("/pay/payhd")
-async def pay_order(request: Request, db: AsyncSession = Depends(get_db)):
+async def pay_order(request: Request, auth=Depends(exchange_auth), db: AsyncSession = Depends(get_db)):
     body = await request_data(request)
     order_id = body.get("id")
     if not order_id:
         return {"code": 7104, "msg": "缺少订单ID"}
     try:
-        order = await get_order(db, str(order_id))
+        account = auth[0]["account"]
+        order = await get_order(db, str(order_id), account)
         if not order:
             return {"code": 7105, "msg": "订单不存在"}
         if order["status"] == "cancel":
             return {"code": 7109, "msg": "已取消订单不可支付"}
         if order["status"] == "success":
             return {"code": 200, "msg": "success"}
-        await execute(db, "UPDATE pay_table SET end_time = NOW(), status = 'success' WHERE id = ?", [order_id])
+        await execute(
+            db,
+            "UPDATE pay_table SET end_time = NOW(), status = 'success' WHERE id = ? AND user_from = ?",
+            [order_id, account],
+        )
         return {"code": 200, "msg": "success"}
     except Exception:
         await db.rollback()

@@ -1,16 +1,17 @@
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from contextlib import suppress
 
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api import ai, auth, bigdata, exchange, files
 from app.config import PROJECT_ROOT, settings
-from app.core.auth import AuthFailure
-from app.core.db import SessionLocal, engine, fetch_one
+from app.core.auth import AuthFailure, auth_dependency, authenticate
+from app.core.db import SessionLocal, engine, fetch_one, get_db
 
 
 @asynccontextmanager
@@ -49,14 +50,32 @@ app.include_router(ai.aisys_router, prefix="/aisys")
 app.include_router(ai.assistant_router, prefix="/assistant")
 
 
-async def poll_payment_status(websocket: WebSocket, order_id: str):
+@app.get("/uploadFile/{tus_id}")
+async def uploaded_file_download(
+    tus_id: str,
+    auth=Depends(auth_dependency("bigdata")),
+    db=Depends(get_db),
+):
+    return await files.uploaded_file_response(tus_id, db)
+
+
+async def poll_payment_status(websocket: WebSocket, order_id: str, account: str):
     while True:
         try:
             async with SessionLocal() as db:
-                order = await fetch_one(db, "SELECT status FROM pay_table WHERE id = ? LIMIT 1", [order_id])
+                order = await fetch_one(
+                    db,
+                    "SELECT status FROM pay_table WHERE id = ? AND user_from = ? LIMIT 1",
+                    [order_id, account],
+                )
+            if not order:
+                await websocket.send_json({"status": "not_found", "id": order_id})
+                return
             if order and order.get("status") == "success":
                 await websocket.send_json({"status": "success", "id": order_id})
                 return
+        except WebSocketDisconnect:
+            return
         except Exception:
             pass
         await asyncio.sleep(2)
@@ -67,15 +86,33 @@ async def payment_status(websocket: WebSocket):
     await websocket.accept()
     polling_task = None
     try:
+        try:
+            credentials = json.loads(await websocket.receive_text())
+            if not isinstance(credentials, dict):
+                raise ValueError
+            token = str(credentials.get("token") or "")
+            order_id = str(credentials.get("id") or "").strip()
+            if not order_id:
+                raise ValueError
+            async with SessionLocal() as db:
+                user, _ = await authenticate(f"Bearer {token}", db, "exchange")
+        except AuthFailure:
+            await websocket.close(code=1008, reason="authentication required")
+            return
+        except (ValueError, json.JSONDecodeError):
+            await websocket.close(code=1008, reason="invalid credentials")
+            return
+        account = user["account"]
+        polling_task = asyncio.create_task(poll_payment_status(websocket, order_id, account))
         while True:
             order_id = (await websocket.receive_text()).strip()
-            if not order_id:
+            if not order_id or order_id.startswith("{"):
                 continue
             if polling_task and not polling_task.done():
                 polling_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await polling_task
-            polling_task = asyncio.create_task(poll_payment_status(websocket, order_id))
+            polling_task = asyncio.create_task(poll_payment_status(websocket, order_id, account))
     except WebSocketDisconnect:
         pass
     finally:
