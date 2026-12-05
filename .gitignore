@@ -1,0 +1,15 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+public/uploadFile/
+storage/
+
+# 本地数据库完整导出，含演示账号口令哈希，不公开
+wjt_sql_v1.sql
+
+# 含个人真实姓名的本地示例数据
+public/json/data1.json
