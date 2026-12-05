@@ -16,6 +16,11 @@ class Settings(BaseSettings):
     database_url: str = "mysql+aiomysql://root:@127.0.0.1:3306/intergration?charset=utf8mb4"
     auth_token_secret: str = "integration-auth-secret"
     auth_token_expires_in: int = 604800
+    auth_demo_fallback_enabled: bool = False
+    jwt_secret_key: str = ""
+    jwt_access_token_expires_in: int = 43200
+    jwt_issuer: str = "integration-server"
+    jwt_audience: str = "integration-apps"
     ai_base_url: str = "https://api.deepseek.com/v1"
     ai_api_key: str = ""
     ai_model: str = "deepseek-chat"

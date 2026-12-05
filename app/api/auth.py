@@ -1,11 +1,13 @@
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import PlainTextResponse
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import auth_dependency, build_user_info, login_by_password
+from app.core.auth import auth_dependency, build_user_info, login_by_password, register_user
 from app.core.db import get_db
+from app.schemas.auth import LoginRequest, RegisterRequest
 
 
 router = APIRouter()
@@ -28,15 +30,23 @@ async def request_data(request: Request) -> dict[str, Any]:
 
 @router.post("/auth/login")
 async def login(request: Request, db: AsyncSession = Depends(get_db)):
-    body = await request_data(request)
-    account = str(body.get("account") or "").strip()
-    password = str(body.get("password") or "").strip()
-    app_name = str(body.get("appName") or "").strip() or None
-    if not account or not password:
+    try:
+        body = LoginRequest.model_validate(await request_data(request))
+    except ValidationError:
         return {"code": 7004, "msg": "账号或密码不能为空"}
-    result = await login_by_password(db, account, password, app_name)
+    result = await login_by_password(db, body.account, body.password, body.appName)
     result.pop("ok", None)
     return result
+
+
+@router.post("/auth/register")
+async def register(request: Request, db: AsyncSession = Depends(get_db)):
+    try:
+        body = RegisterRequest.model_validate(await request_data(request))
+    except ValidationError as exc:
+        first_error = exc.errors()[0]
+        return {"code": 7004, "msg": first_error.get("msg", "注册信息无效")}
+    return await register_user(db, body.account, body.password, body.display_name)
 
 
 @router.get("/auth/userInfo")
@@ -74,35 +84,22 @@ async def portal_user_info(auth=Depends(protected_auth)):
     return {"code": 200, "msg": "success", "data": build_user_info(user, token)}
 
 
-DEVOPS_USERS = {
-    "admin": ("admin_a1b2c3d4e5f6", ["appMode", "fileMode", "pipelineMode", "taskMode"]),
-    "tenement": ("tenement_a1b2c3d4e5f6", ["appMode", "pipelineMode", "taskMode"]),
-}
-
-
 @router.post("/devops/login")
-async def devops_login(request: Request):
+async def devops_login(request: Request, db: AsyncSession = Depends(get_db)):
     body = await request_data(request)
-    account = str(body.get("account") or "")
-    if account not in DEVOPS_USERS:
-        return {"code": 7003, "msg": "账号密码错误"}
-    token, rules = DEVOPS_USERS[account]
-    return {
-        "code": 200,
-        "msg": "success",
-        "data": {"account": "admin", "token": token, "appRuleList": rules},
-    }
+    account = str(body.get("account") or "").strip()
+    password = str(body.get("password") or "")
+    if not account or not password:
+        return {"code": 7004, "msg": "账号或密码不能为空"}
+    result = await login_by_password(db, account, password, "devops")
+    result.pop("ok", None)
+    return result
 
 
 @router.get("/devops/userInfo")
-async def devops_user_info(authorization: str | None = Header(default=None)):
-    tokens = {token: rules for token, rules in DEVOPS_USERS.values()}
-    token = authorization or ""
-    if not token:
-        return {"code": 7001, "msg": "未提供认证token"}
-    if token not in tokens:
-        return {"code": 7002, "msg": "token已失效"}
-    return {"code": 200, "msg": "success", "data": {"account": "admin", "token": token, "appRuleList": tokens[token]}}
+async def devops_user_info(auth=Depends(auth_dependency("devops"))):
+    user, token = auth
+    return {"code": 200, "msg": "success", "data": build_user_info(user, token)}
 
 
 @router.get("/test/userName/{user_name}/id/{user_id}")

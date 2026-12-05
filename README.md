@@ -18,7 +18,7 @@ python -m pip install -r requirements.txt
 Copy-Item .env.example .env
 ```
 
-修改 `.env` 中的 `DATABASE_URL`、`AUTH_TOKEN_SECRET`，按需配置 AI 服务，然后启动：
+修改 `.env` 中的 `DATABASE_URL`、`AUTH_TOKEN_SECRET` 和 `JWT_SECRET_KEY`，按需配置 AI 服务，然后启动。`JWT_SECRET_KEY` 必须是至少 32 字节的独立随机值，不能与兼容旧 token 的 `AUTH_TOKEN_SECRET` 共用：
 
 ```powershell
 python -m app
@@ -36,7 +36,7 @@ python -m app
 mysql+aiomysql://用户名:密码@主机:3306/intergration?charset=utf8mb4
 ```
 
-本项目不在源码中保存原 Express 项目的数据库密码。认证服务在数据库不可用或用户表未初始化时沿用原项目的内置演示用户回退逻辑。
+本项目不在源码中保存原 Express 项目的数据库密码。内置演示用户回退默认关闭；仅可在隔离的本地演示环境通过 `AUTH_DEMO_FALLBACK_ENABLED=true` 显式启用，生产环境必须保持关闭并使用数据库中的正式账号。
 
 ## 接口迁移
 
@@ -50,11 +50,13 @@ mysql+aiomysql://用户名:密码@主机:3306/intergration?charset=utf8mb4
 - `WS /pay`：支付订单状态轮询
 - `/html/*`、`/json/*`、`/stylesheets/*`：原有静态文件
 
-统一认证接口仍返回原有的 `code`、`msg`、`data` 结构，受保护接口使用 `Authorization: Bearer <token>`。`/devops` 保留原演示 token 逻辑。
+统一认证接口仍返回原有的 `code`、`msg`、`data` 结构，受保护接口使用 `Authorization: Bearer <token>`。`POST /auth/register` 要求 8 至 128 位密码，密码以 Argon2id 哈希存储；已有 PBKDF2 账号在成功登录后逐步升级。`POST /auth/login` 返回 HS256 JWT，默认有效期 12 小时，可由 `JWT_ACCESS_TOKEN_EXPIRES_IN` 配置；迁移期间仍验证旧 HMAC token。
+
+主应用、交易所、大数据与 AI 共用 `intergration_token`，前端请求统一携带 Bearer token。自助注册只获得 `main`、`exchange`、`bigdata`、`aisystem` 权限；DevOps 不开放自助注册，`/devops/login` 与 `/devops/userInfo` 均要求数据库用户具备单独授予的 `devops` 权限。
 
 ## 配置
 
-配置项见 `.env.example`。部署环境应使用随机 `AUTH_TOKEN_SECRET`、正确的 MySQL 凭据和明确的 `CORS_ORIGINS`；AI 接口通过 `AI_BASE_URL`、`AI_API_KEY`、`AI_MODEL` 配置。上传内容保存在 `public/uploadFile`，该目录已加入忽略列表。
+配置项见 `.env.example`。部署环境应使用两个互不相同的随机 `AUTH_TOKEN_SECRET` 与 `JWT_SECRET_KEY`、正确的 MySQL 凭据和明确的 `CORS_ORIGINS`；不要把 `.env` 加入版本控制。AI 接口通过 `AI_BASE_URL`、`AI_API_KEY`、`AI_MODEL` 配置。上传内容保存在 `public/uploadFile`，该目录已加入忽略列表。
 
 ## 大文件上传（tusd）
 

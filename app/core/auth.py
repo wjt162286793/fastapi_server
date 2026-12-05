@@ -3,13 +3,22 @@ import hashlib
 import hmac
 import json
 import time
+import uuid
 from typing import Any
 
+import jwt
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from fastapi import Depends, Header
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.core.db import fetch_one, get_db
+from app.core.db import execute, fetch_one, get_db
+
+
+password_hasher = PasswordHasher()
+PUBLIC_APP_RULES = ["main", "exchange", "bigdata", "aisystem"]
 
 
 FALLBACK_USERS = {
@@ -80,6 +89,7 @@ def _normalize_user(row: dict[str, Any] | None) -> dict[str, Any] | None:
         "passwordSalt": row.get("password_salt") or row.get("passwordSalt"),
         "passwordHash": row.get("password_hash") or row.get("passwordHash"),
         "appRuleList": _parse_rule_list(row.get("app_rule_list") or row.get("appRuleList")),
+        "_persisted": True,
     }
 
 
@@ -95,9 +105,11 @@ async def find_user(db: AsyncSession, account: str | None = None, user_id: str |
             return _normalize_user(row)
     except Exception:
         await db.rollback()
-    if account is not None:
+    if settings.auth_demo_fallback_enabled and account is not None:
         return FALLBACK_USERS.get(account)
-    return next((user for user in FALLBACK_USERS.values() if user["id"] == user_id), None)
+    if settings.auth_demo_fallback_enabled and user_id is not None:
+        return next((user for user in FALLBACK_USERS.values() if user["id"] == user_id), None)
+    return None
 
 
 def build_user_info(user: dict[str, Any], token: str) -> dict[str, Any]:
@@ -110,19 +122,131 @@ def build_user_info(user: dict[str, Any], token: str) -> dict[str, Any]:
     }
 
 
+def _verify_password(password: str, user: dict[str, Any]) -> bool:
+    encoded_hash = str(user.get("passwordHash") or "")
+    if encoded_hash.startswith("$argon2id$"):
+        try:
+            return password_hasher.verify(encoded_hash, password)
+        except (InvalidHashError, VerificationError, VerifyMismatchError):
+            return False
+    salt = str(user.get("passwordSalt") or "")
+    return bool(salt and hmac.compare_digest(_hash_password(password, salt), encoded_hash))
+
+
+def _create_access_token(user: dict[str, Any]) -> str:
+    secret = settings.jwt_secret_key.encode("utf-8")
+    if len(secret) < 32:
+        raise RuntimeError("JWT_SECRET_KEY must contain at least 32 bytes")
+    issued_at = int(time.time())
+    claims = {
+        "sub": user["id"],
+        "uid": user["id"],
+        "account": user["account"],
+        "iat": issued_at,
+        "nbf": issued_at,
+        "exp": issued_at + settings.jwt_access_token_expires_in,
+        "jti": str(uuid.uuid4()),
+        "iss": settings.jwt_issuer,
+        "aud": settings.jwt_audience,
+    }
+    return jwt.encode(claims, secret, algorithm="HS256")
+
+
+def _decode_access_token(token: str) -> dict[str, Any]:
+    try:
+        return jwt.decode(
+            token,
+            settings.jwt_secret_key,
+            algorithms=["HS256"],
+            issuer=settings.jwt_issuer,
+            audience=settings.jwt_audience,
+        )
+    except jwt.PyJWTError:
+        raise AuthFailure(7002, "token已失效")
+
+
+def _decode_legacy_token(token: str) -> dict[str, Any]:
+    parts = token.split(".")
+    if len(parts) != 2 or not hmac.compare_digest(parts[1], _sign(parts[0])):
+        raise AuthFailure(7002, "token已失效")
+    try:
+        payload = json.loads(_b64decode(parts[0]))
+    except (ValueError, json.JSONDecodeError):
+        raise AuthFailure(7002, "token已失效")
+    if not payload.get("exp") or int(payload["exp"]) < int(time.time()):
+        raise AuthFailure(7002, "token已失效")
+    return payload
+
+
 async def login_by_password(db: AsyncSession, account: str, password: str, app_name: str | None = None) -> dict[str, Any]:
-    user = await find_user(db, account=account)
-    if not user or not hmac.compare_digest(_hash_password(password, user["passwordSalt"]), user["passwordHash"]):
+    user = await find_user(db, account=account.strip().lower())
+    if not user or not _verify_password(password, user):
         return {"ok": False, "code": 7003, "msg": "账号密码错误"}
     if user["status"] != 1:
         return {"ok": False, "code": 7005, "msg": "账号已被禁用"}
     if app_name and app_name not in user["appRuleList"]:
         return {"ok": False, "code": 7006, "msg": "当前账号无权限访问该系统"}
-    now = int(time.time())
-    payload = {"uid": user["id"], "account": user["account"], "iat": now, "exp": now + settings.auth_token_expires_in}
-    encoded = _b64encode(json.dumps(payload, separators=(",", ":")).encode())
-    token = f"{encoded}.{_sign(encoded)}"
+    if user.get("_persisted") and not str(user["passwordHash"]).startswith("$argon2id$"):
+        try:
+            await execute(
+                db,
+                "UPDATE integration_users SET password_salt = ?, password_hash = ?, updated_at = NOW() WHERE id = ?",
+                ["argon2id", password_hasher.hash(password), user["id"]],
+            )
+        except Exception:
+            await db.rollback()
+    token = _create_access_token(user)
     return {"ok": True, "code": 200, "msg": "success", "data": build_user_info(user, token)}
+
+
+async def register_user(
+    db: AsyncSession,
+    account: str,
+    password: str,
+    display_name: str | None = None,
+) -> dict[str, Any]:
+    account = account.strip().lower()
+    try:
+        existing = await fetch_one(db, "SELECT id FROM integration_users WHERE account = ? LIMIT 1", [account])
+    except Exception:
+        await db.rollback()
+        return {"code": 7500, "msg": "注册服务暂不可用"}
+    if existing or (settings.auth_demo_fallback_enabled and account in FALLBACK_USERS):
+        return {"code": 7008, "msg": "账号已存在"}
+    user = {
+        "id": str(uuid.uuid4()),
+        "account": account,
+        "displayName": (display_name or account).strip()[:64] or account,
+        "status": 1,
+        "passwordSalt": "argon2id",
+        "passwordHash": password_hasher.hash(password),
+        "appRuleList": PUBLIC_APP_RULES.copy(),
+        "_persisted": True,
+    }
+    try:
+        await execute(
+            db,
+            """INSERT INTO integration_users
+               (id, account, display_name, password_salt, password_hash, app_rule_list, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, NOW(), NOW())""",
+            [
+                user["id"],
+                user["account"],
+                user["displayName"],
+                user["passwordSalt"],
+                user["passwordHash"],
+                json.dumps(user["appRuleList"], separators=(",", ":")),
+                user["status"],
+            ],
+        )
+    except IntegrityError:
+        await db.rollback()
+        return {"code": 7008, "msg": "账号已存在"}
+    except Exception:
+        await db.rollback()
+        return {"code": 7500, "msg": "注册服务暂不可用"}
+    token = _create_access_token(user)
+    return {"code": 200, "msg": "success", "data": build_user_info(user, token)}
 
 
 async def authenticate(
@@ -135,16 +259,8 @@ async def authenticate(
         token = token[7:].strip()
     if not token:
         raise AuthFailure(7001, "未提供认证token")
-    parts = token.split(".")
-    if len(parts) != 2 or not hmac.compare_digest(parts[1], _sign(parts[0])):
-        raise AuthFailure(7002, "token已失效")
-    try:
-        payload = json.loads(_b64decode(parts[0]))
-    except (ValueError, json.JSONDecodeError):
-        raise AuthFailure(7002, "token已失效")
-    if not payload.get("exp") or int(payload["exp"]) < int(time.time()):
-        raise AuthFailure(7002, "token已失效")
-    user = await find_user(db, user_id=str(payload.get("uid", "")))
+    payload = _decode_access_token(token) if token.count(".") == 2 else _decode_legacy_token(token)
+    user = await find_user(db, user_id=str(payload.get("uid") or payload.get("sub") or ""))
     if not user or user["status"] != 1:
         raise AuthFailure(7002, "token已失效")
     if app_name and app_name not in user["appRuleList"]:
