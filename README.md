@@ -44,7 +44,7 @@ mysql+aiomysql://用户名:密码@主机:3306/intergration?charset=utf8mb4
 - `/auth/*`、`/portal/*`、`/devops/*`：登录与用户信息
 - `/exchange/*`：认证、订单、行情、K 线
 - `/bigdata/*`：图表、资产、字典、工作台、流程/组织图、文件记录
-- `/fileMode/*`：文件上传与健康检查
+- `/fileMode/*`：普通 multipart 文件上传与健康检查；Tus 分片上传由官方 tusd 服务处理
 - `POST /aisys/`：受统一认证保护的 SSE 大模型响应
 - `POST /assistant/chat`：本地 Markdown 检索、会话记忆和可选模型工具调用
 - `WS /pay`：支付订单状态轮询
@@ -55,6 +55,88 @@ mysql+aiomysql://用户名:密码@主机:3306/intergration?charset=utf8mb4
 ## 配置
 
 配置项见 `.env.example`。部署环境应使用随机 `AUTH_TOKEN_SECRET`、正确的 MySQL 凭据和明确的 `CORS_ORIGINS`；AI 接口通过 `AI_BASE_URL`、`AI_API_KEY`、`AI_MODEL` 配置。上传内容保存在 `public/uploadFile`，该目录已加入忽略列表。
+
+## 大文件上传（tusd）
+
+大文件上传使用官方 `tusd` v2.10.4，不再由 FastAPI 自行实现 Tus 协议。FastAPI 继续负责登录鉴权、文件哈希计算、数据库登记和下载/删除；tusd 负责断点续传，并与 FastAPI 共用 `UPLOAD_DIR`。上传文件和 tusd 的 `.info` 元数据都保存在该目录中。
+
+本地 Windows 在 FastAPI 启动后，另开终端运行：
+
+```powershell
+.\scripts\run_tusd.ps1
+```
+
+Linux 服务器运行：
+
+```bash
+bash scripts/run_tusd.sh
+```
+
+脚本首次运行会从 tusd 官方 GitHub Release 下载对应平台的预编译程序，并校验固定的 SHA-256；程序放在被 Git 忽略的 `tools/tusd/` 目录。无需安装 Go 或 Docker。服务默认监听 `8052`，Tus endpoint 为 `/fileMode/`，最大文件大小沿用 `UPLOAD_MAX_SIZE_MB`，默认 1 GiB。请确认 `.env` 中的 `TUSD_UPLOAD_DIR` 与 `UPLOAD_DIR` 指向同一目录。
+
+创建上传时 tusd 会调用 FastAPI 的 `/fileMode/internal/pre-create` Hook，验证现有 Authorization token 及 `bigdata` 权限；传输过程的 Hook 也会检查 token。线上 Nginx 还应使用 FastAPI 的 `/fileMode/internal/auth-check` 对每个 Tus 请求做 `auth_request`，确保 HEAD/PATCH 等请求在到达 tusd 前也经过鉴权。Uppy 仍使用 Tus 协议，但独立应用和主应用子应用走不同入口：
+
+- 独立应用使用同源 `/fileMode/`；开发服务器会将其代理到本地 tusd。
+- 主应用内的 bigdata 子应用使用 `/bigdata-sub-api/fileMode/`；Vite 开发代理会将它转发到 tusd。
+- 线上应在当前前端域名的 HTTPS 反向代理中分别转发 `/fileMode/` 和 `/bigdata-sub-api/fileMode/` 到 `127.0.0.1:8052/fileMode/`。不要让 HTTPS 页面直接请求 HTTP tusd 端口，否则浏览器会拦截混合内容。
+
+线上反向代理需关闭请求缓冲并延长超时，避免代理先缓存整个文件、破坏分片传输。Nginx 示例（将对应 `location` 合并到现有站点配置）：
+
+```nginx
+location /fileMode/ {
+    if ($http_access_control_request_method != "") {
+        add_header Access-Control-Allow-Origin *;
+        add_header Access-Control-Allow-Methods "POST, PATCH, HEAD, OPTIONS";
+        add_header Access-Control-Allow-Headers "Authorization, Tus-Resumable, Upload-Length, Upload-Metadata, Upload-Offset, Content-Type, Upload-Checksum, Upload-Defer-Length, Upload-Concat";
+        add_header Access-Control-Max-Age 86400;
+        return 204;
+    }
+    auth_request /_tusd_auth;
+    proxy_pass http://127.0.0.1:8052/fileMode/;
+    proxy_http_version 1.1;
+    proxy_request_buffering off;
+    proxy_buffering off;
+    client_max_body_size 0;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}
+
+location /bigdata-sub-api/fileMode/ {
+    if ($http_access_control_request_method != "") {
+        add_header Access-Control-Allow-Origin *;
+        add_header Access-Control-Allow-Methods "POST, PATCH, HEAD, OPTIONS";
+        add_header Access-Control-Allow-Headers "Authorization, Tus-Resumable, Upload-Length, Upload-Metadata, Upload-Offset, Content-Type, Upload-Checksum, Upload-Defer-Length, Upload-Concat";
+        add_header Access-Control-Max-Age 86400;
+        return 204;
+    }
+    auth_request /_tusd_auth;
+    proxy_pass http://127.0.0.1:8052/fileMode/;
+    proxy_http_version 1.1;
+    proxy_request_buffering off;
+    proxy_buffering off;
+    client_max_body_size 0;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}
+
+location = /_tusd_auth {
+    internal;
+    proxy_pass http://127.0.0.1:8051/fileMode/internal/auth-check;
+    proxy_pass_request_body off;
+    proxy_set_header Content-Length "";
+    proxy_set_header Authorization $http_authorization;
+}
+```
+
+如果 tusd 位于反向代理之后，在 tusd 所用 `.env` 中设置 `TUSD_BEHIND_PROXY=true`，让 tusd 返回浏览器可访问的外部上传 URL。默认 tusd 只监听 `127.0.0.1:8052`；若反向代理在其他机器/容器，再按网络拓扑调整 `TUSD_HOST`，并通过防火墙限制访问。线上只开放 HTTPS 入口，不要直接暴露 tusd 端口。
 
 ## 测试
 

@@ -1,18 +1,86 @@
 import hashlib
+import json
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 import aiofiles
-from fastapi import APIRouter, Depends, File, Form, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.auth import request_data
 from app.config import settings
+from app.core.auth import AuthFailure, authenticate
 from app.core.db import execute, fetch_one, get_db
 
 
 router = APIRouter()
 MAX_SIZE = max(1, settings.upload_max_size_mb) * 1024 * 1024
+SAFE_ID_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
+
+
+def safe_upload_id(value: str) -> str | None:
+    value = (value or "").strip()
+    if not value or Path(value).name != value or any(c not in SAFE_ID_CHARS for c in value):
+        return None
+    return value
+
+
+@router.get("/internal/auth-check")
+async def check_tusd_request_auth(request: Request, db: AsyncSession = Depends(get_db)):
+    try:
+        await authenticate(request.headers.get("authorization"), db, "bigdata")
+        return Response(status_code=204)
+    except AuthFailure as exc:
+        return Response(status_code=403 if exc.code == 7006 else 401)
+
+
+@router.post("/internal/pre-create")
+async def authorize_tusd_upload(request: Request, db: AsyncSession = Depends(get_db)):
+    hook_payload = {}
+    try:
+        hook_payload = await request.json()
+    except (ValueError, AttributeError):
+        pass
+    if not isinstance(hook_payload, dict):
+        hook_payload = {}
+    hook_event = hook_payload.get("Event") or {}
+    if not isinstance(hook_event, dict):
+        hook_event = {}
+    hook_request = hook_event.get("HTTPRequest") or {}
+    if not isinstance(hook_request, dict):
+        hook_request = {}
+    hook_headers = hook_request.get("Header") or {}
+    if not isinstance(hook_headers, dict):
+        hook_headers = {}
+    authorization = request.headers.get("authorization")
+    if not authorization:
+        authorization = next(
+            (value for key, values in hook_headers.items() if key.lower() == "authorization"
+             for value in (values if isinstance(values, list) else [values])),
+            None,
+        )
+    try:
+        await authenticate(authorization, db, "bigdata")
+        return JSONResponse(content={})
+    except AuthFailure as exc:
+        status_code = 403 if exc.code == 7006 else 401
+        hook_response = {
+            "HTTPResponse": {
+                "StatusCode": status_code,
+                "Body": json.dumps({"code": exc.code, "msg": exc.message}, ensure_ascii=False),
+                "Header": {"Content-Type": "application/json"},
+            }
+        }
+        hook_type = hook_payload.get("Type")
+        if hook_type == "pre-create":
+            hook_response["RejectUpload"] = True
+        elif hook_type == "post-receive":
+            hook_response["StopUpload"] = True
+        return JSONResponse(
+            content=hook_response
+        )
 
 
 @router.get("/health")
@@ -80,3 +148,140 @@ async def upload_file(
         return JSONResponse(status_code=500, content={"code": 500, "msg": "db error"})
     finally:
         await file.close()
+
+
+@router.post("/upload-chunk")
+async def upload_chunk(
+    upload_id: str = Form(...),
+    chunk_index: int = Form(...),
+    total_chunks: int = Form(...),
+    filename: str = Form(default=""),
+    chunk: UploadFile = File(...),
+):
+    """Append a single chunk to the in-progress upload file (native chunked upload)."""
+    safe_id = safe_upload_id(upload_id)
+    if not safe_id:
+        return JSONResponse(status_code=400, content={"code": 7001, "msg": "invalid upload_id"})
+    if total_chunks < 1 or chunk_index < 0 or chunk_index >= total_chunks:
+        return JSONResponse(status_code=400, content={"code": 7001, "msg": "invalid chunk index"})
+
+    settings.upload_dir.mkdir(parents=True, exist_ok=True)
+    part_path = settings.upload_dir / f"{safe_id}.part"
+
+    # Reject if the accumulated file already exceeds the max size.
+    if part_path.is_file() and part_path.stat().st_size > MAX_SIZE:
+        return JSONResponse(status_code=413, content={"code": 413, "msg": "file too large"})
+
+    data = await chunk.read()
+    try:
+        async with aiofiles.open(part_path, "ab") as output:
+            await output.write(data)
+    except OSError:
+        return JSONResponse(status_code=500, content={"code": 500, "msg": "write chunk failed"})
+    finally:
+        await chunk.close()
+
+    if part_path.is_file() and part_path.stat().st_size > MAX_SIZE:
+        try:
+            part_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return JSONResponse(status_code=413, content={"code": 413, "msg": "file too large"})
+
+    return {"code": 200, "msg": "success", "data": {"upload_id": safe_id, "chunk_index": chunk_index}}
+
+
+@router.post("/complete-upload")
+async def complete_upload(request: Request, db: AsyncSession = Depends(get_db)):
+    """Finalize a chunked upload: compute hash, store metadata, register in DB, dedupe."""
+    body = await request_data(request)
+    safe_id = safe_upload_id(str(body.get("upload_id") or ""))
+    if not safe_id:
+        return JSONResponse(status_code=400, content={"code": 7001, "msg": "invalid upload_id"})
+
+    part_path = settings.upload_dir / f"{safe_id}.part"
+    final_path = settings.upload_dir / safe_id
+    meta_path = settings.upload_dir / f"{safe_id}.json"
+
+    if not part_path.is_file():
+        # Already finalized or never started.
+        if final_path.is_file():
+            row = await fetch_one(db, "SELECT * FROM file_table WHERE tus_id = ? LIMIT 1", [safe_id])
+            if row:
+                return {"code": 200, "msg": "success", "data": {**row, "duplicate": False}}
+        return JSONResponse(status_code=404, content={"code": 404, "msg": "upload not found"})
+
+    size = part_path.stat().st_size
+    if size <= 0 or size > MAX_SIZE:
+        try:
+            part_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return JSONResponse(status_code=413 if size > MAX_SIZE else 400, content={"code": 413 if size > MAX_SIZE else 7001, "msg": "invalid file size"})
+
+    digest = hashlib.sha256()
+    try:
+        async with aiofiles.open(part_path, "rb") as src:
+            while data := await src.read(1024 * 1024):
+                digest.update(data)
+    except OSError:
+        return JSONResponse(status_code=500, content={"code": 500, "msg": "hash failed"})
+
+    file_hash = digest.hexdigest()
+    original_name = str(body.get("filename") or body.get("name") or safe_id).strip()
+    stored_name = Path(original_name).name or safe_id
+    extension = str(body.get("extension") or "").strip()
+    if extension.lower() in {"undefined", "null"}:
+        extension = ""
+    extension = extension or Path(stored_name).suffix.lstrip(".")
+
+    # Deduplicate by content hash.
+    existing = await fetch_one(db, "SELECT * FROM file_table WHERE hash = ? LIMIT 1", [file_hash])
+    if existing and str(existing.get("tus_id") or "") != safe_id:
+        existing_tus_id = str(existing.get("tus_id") or "")
+        existing_path = settings.upload_dir / existing_tus_id if existing_tus_id else None
+        if existing_path and existing_path.is_file():
+            try:
+                part_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return {"code": 200, "msg": "success", "data": {**existing, "duplicate": True}}
+
+    # Move part file to final location and write a small metadata sidecar.
+    try:
+        if final_path.exists():
+            final_path.unlink(missing_ok=True)
+        part_path.rename(final_path)
+        meta_path.write_text(
+            json.dumps({"name": stored_name, "size": size, "extension": extension}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError:
+        try:
+            part_path.unlink(missing_ok=True)
+            final_path.unlink(missing_ok=True)
+            meta_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return JSONResponse(status_code=500, content={"code": 500, "msg": "finalize failed"})
+
+    created_at = datetime.fromtimestamp(final_path.stat().st_mtime)
+    try:
+        await execute(
+            db,
+            """INSERT INTO file_table (hash,tus_id,name,extension,size,time) VALUES (?,?,?,?,?,?)
+               ON DUPLICATE KEY UPDATE tus_id=VALUES(tus_id),name=VALUES(name),
+               extension=VALUES(extension),size=VALUES(size),time=VALUES(time)""",
+            [file_hash, safe_id, stored_name, extension, size, created_at],
+        )
+    except Exception:
+        await db.rollback()
+        try:
+            final_path.unlink(missing_ok=True)
+            meta_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return JSONResponse(status_code=500, content={"code": 500, "msg": "db error"})
+
+    saved = await fetch_one(db, "SELECT * FROM file_table WHERE hash = ? LIMIT 1", [file_hash])
+    return {"code": 200, "msg": "success", "data": {**(saved or {}), "duplicate": False}}

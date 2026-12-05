@@ -1,3 +1,5 @@
+import aiofiles
+import hashlib
 import json
 from datetime import datetime
 from pathlib import Path
@@ -619,16 +621,36 @@ async def modebuild_delete(kind: str, request: Request, db: AsyncSession = Depen
 def file_items_from_disk() -> list[dict[str, Any]]:
     items = []
     try:
-        for meta_path in settings.upload_dir.glob("*.json"):
+        metadata_files = list(settings.upload_dir.glob("*.info"))
+        metadata_files.extend(
+            path for path in settings.upload_dir.glob("*.json")
+            if not path.with_suffix(".info").exists()
+        )
+        for meta_path in metadata_files:
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                metadata = meta.get("metadata") or {}
-                name = metadata.get("name") or metadata.get("filename") or ""
+                metadata = meta.get("MetaData") or meta.get("metadata") or {}
+                name = metadata.get("name") or metadata.get("filename") or meta.get("name") or ""
                 tus_id = meta_path.stem
+                expected_size = int(meta.get("Size", meta.get("size")) or 0)
+                offset = int(meta.get("Offset", meta.get("offset", expected_size)) or 0)
+                is_tusd_info = meta_path.suffix == ".info"
+                # Native .json sidecar has no Offset field; treat as complete.
+                is_native = meta_path.suffix == ".json" and "Offset" not in meta and "offset" not in meta
+                if bool(meta.get("SizeIsDeferred")) or (not is_tusd_info and not is_native and offset != expected_size):
+                    continue
+                file_path = settings.upload_dir / tus_id
+                if not file_path.is_file():
+                    continue
+                if expected_size and file_path.stat().st_size != expected_size:
+                    continue
+                actual_size = file_path.stat().st_size
                 items.append({
                     "hash": tus_id, "tus_id": tus_id, "name": name,
-                    "extension": Path(name).suffix.lstrip("."), "size": int(meta.get("size") or 0),
-                    "time": meta.get("creation_date"), "type": metadata.get("type") or metadata.get("filetype") or "",
+                    "extension": meta.get("extension") or Path(name).suffix.lstrip("."),
+                    "size": actual_size,
+                    "time": datetime.fromtimestamp(file_path.stat().st_mtime),
+                    "type": metadata.get("type") or metadata.get("filetype") or "",
                 })
             except (OSError, ValueError, TypeError):
                 continue
@@ -694,14 +716,57 @@ async def file_rescan(db: AsyncSession = Depends(get_db)):
 @router.post("/savehashTofile")
 async def save_hash(request: Request, db: AsyncSession = Depends(get_db)):
     body = await request_data(request)
-    if not body.get("hash"):
-        return err(7001, "hash required")
+    tus_id = str(body.get("tus_id") or body.get("hash") or "").strip()
+    if not tus_id or Path(tus_id).name != tus_id or any(char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for char in tus_id):
+        return err(7001, "valid tus_id required")
+    file_path = settings.upload_dir / tus_id
+    meta_path = settings.upload_dir / f"{tus_id}.info"
+    if not meta_path.is_file():
+        meta_path = settings.upload_dir / f"{tus_id}.json"
     try:
+        if not file_path.is_file() or not meta_path.is_file():
+            return err(404, "uploaded file not found")
+        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+        size = file_path.stat().st_size
+        expected_size = int(metadata.get("Size", metadata.get("size")) or 0)
+        offset = int(metadata.get("Offset", metadata.get("offset", size)) or 0)
+        is_tusd_info = meta_path.suffix == ".info"
+        # Native .json sidecar has no Offset field; completeness is verified by file size.
+        is_native = meta_path.suffix == ".json" and "Offset" not in metadata and "offset" not in metadata
+        # Tusd tracks the current offset in the data file size, not the .info Offset field.
+        if (
+            bool(metadata.get("SizeIsDeferred"))
+            or (expected_size and size != expected_size)
+            or (not is_tusd_info and not is_native and offset != size)
+        ):
+            return err(409, "upload is not complete")
+
+        digest = hashlib.sha256()
+        async with aiofiles.open(file_path, "rb") as uploaded_file:
+            while chunk := await uploaded_file.read(1024 * 1024):
+                digest.update(chunk)
+        file_hash = digest.hexdigest()
+        tus_metadata = metadata.get("MetaData") or metadata.get("metadata") or {}
+        name = str(body.get("name") or tus_metadata.get("name") or tus_metadata.get("filename") or tus_id)
+        extension = str(body.get("extension") or Path(name).suffix.lstrip(".")).strip()
+        if extension.lower() in {"undefined", "null"}:
+            extension = ""
+        created_at = datetime.fromtimestamp(file_path.stat().st_mtime)
+
+        existing = await fetch_one(db, "SELECT * FROM file_table WHERE hash = ? LIMIT 1", [file_hash])
+        existing_tus_id = str((existing or {}).get("tus_id") or (existing or {}).get("hash") or "")
+        existing_path = settings.upload_dir / existing_tus_id if existing_tus_id else None
+        if existing and existing_tus_id != tus_id and existing_path and existing_path.is_file():
+            file_path.unlink(missing_ok=True)
+            meta_path.unlink(missing_ok=True)
+            return ok({**existing, "duplicate": True})
+
         await execute(db, """INSERT INTO file_table (hash,tus_id,name,extension,size,time) VALUES (?,?,?,?,?,?)
             ON DUPLICATE KEY UPDATE tus_id=VALUES(tus_id),name=VALUES(name),extension=VALUES(extension),
             size=VALUES(size),time=VALUES(time)""",
-            [body["hash"], body.get("tus_id") or "", body.get("name") or "", body.get("extension") or "", int(body.get("size") or 0), datetime.now()])
-        return ok(await fetch_one(db, "SELECT * FROM file_table WHERE hash = ? LIMIT 1", [body["hash"]]))
+            [file_hash, tus_id, name, extension, size, created_at])
+        saved_record = await fetch_one(db, "SELECT * FROM file_table WHERE hash = ? LIMIT 1", [file_hash])
+        return ok({**(saved_record or {}), "duplicate": False})
     except Exception:
         await db.rollback()
         return err(500, "db error")
@@ -720,7 +785,12 @@ async def delete_file(request: Request, db: AsyncSession = Depends(get_db)):
         if row:
             tus_id = str(row.get("tus_id") or "")
             if tus_id and Path(tus_id).name == tus_id:
-                for path in (settings.upload_dir / tus_id, settings.upload_dir / f"{tus_id}.json"):
+                for path in (
+                    settings.upload_dir / tus_id,
+                    settings.upload_dir / f"{tus_id}.info",
+                    settings.upload_dir / f"{tus_id}.json",
+                    settings.upload_dir / f"{tus_id}.part",
+                ):
                     try:
                         path.unlink(missing_ok=True)
                     except OSError:

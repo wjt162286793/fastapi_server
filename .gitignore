@@ -7,6 +7,7 @@ __pycache__/
 htmlcov/
 public/uploadFile/
 storage/
+/tools/tusd/
 
 # 本地数据库完整导出，含演示账号口令哈希，不公开
 wjt_sql_v1.sql
