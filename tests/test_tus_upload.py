@@ -148,9 +148,16 @@ def test_save_hash_accepts_frontend_payload_and_tusd_info(tmp_path, monkeypatch)
     monkeypatch.setattr(bigdata, "execute", execute)
     monkeypatch.setattr(bigdata, "fetch_one", fetch_one)
 
-    result = asyncio.run(bigdata.save_hash(object(), db=FakeDatabase()))
+    result = asyncio.run(
+        bigdata.save_hash(
+            object(),
+            auth=({"id": "alice"}, "token"),
+            db=FakeDatabase(),
+        )
+    )
 
     assert result["code"] == 200
     assert result["data"]["hash"] == hashlib.sha256(content).hexdigest()
     assert result["data"]["duplicate"] is False
     assert stored_rows[0][0] == hashlib.sha256(content).hexdigest()
+    assert stored_rows[1][0] == "alice"

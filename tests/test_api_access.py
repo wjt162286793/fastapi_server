@@ -25,22 +25,82 @@ def test_exchange_order_lookup_is_scoped_to_owner(monkeypatch):
     assert captured["params"] == ["order-123", "alice"]
 
 
-def test_exchange_orderbook_and_empty_assets_routes(monkeypatch):
+def test_demo_payment_settlement_uses_funding_wallet_and_refuses_overspend(monkeypatch):
+    class FakeDb:
+        def __init__(self):
+            self.calls = []
+
+        async def execute(self, statement, params):
+            self.calls.append((str(statement), params))
+
+    async def fake_ensure_balances(_db, _account):
+        return None
+
+    monkeypatch.setattr(exchange_api, "ensure_demo_balances", fake_ensure_balances)
+    db = FakeDb()
+
+    async def enough_balance(_db, _sql, _params):
+        return {"available": 2}
+
+    monkeypatch.setattr(exchange_api, "fetch_one", enough_balance)
+    order = {"to_type": "BTC", "to_value": 1, "get_type": "CNY", "get_value": 60000}
+    result = asyncio.run(exchange_api.settle_demo_payment(db, order, "alice"))
+
+    assert result is None
+    assert len(db.calls) == 4
+    assert db.calls[0][1] == {"amount": 1.0, "account": "alice", "asset": "BTC"}
+    assert db.calls[2][1] == {"amount": 60000.0, "account": "alice", "asset": "CNY"}
+
+    async def insufficient_balance(_db, _sql, _params):
+        return {"available": 0.5}
+
+    monkeypatch.setattr(exchange_api, "fetch_one", insufficient_balance)
+    db = FakeDb()
+    result = asyncio.run(exchange_api.settle_demo_payment(db, order, "alice"))
+
+    assert "余额不足" in result
+    assert db.calls == []
+
+
+def test_exchange_demo_market_account_and_otc_routes(monkeypatch):
     async def fake_db():
         yield object()
 
     async def fake_ticker(symbol, interval, db):
-        return {"code": 200, "data": {"close": 100.0}}
+        return {
+            "code": 200,
+            "data": {"close": 100.0, "changePct": 1.25, "volume": 500.0},
+        }
+
+    async def fake_ensure_demo_balances(_db, _account):
+        return None
+
+    async def fake_fetch_all(_db, sql, params):
+        assert params == ["alice"]
+        if "GROUP BY asset" in sql:
+            return [{
+                "asset": "USDT",
+                "available": 10000,
+                "locked": 0,
+                "fundingAvailable": 0,
+            }]
+        return []
 
     monkeypatch.setattr(exchange_api, "ticker", fake_ticker)
+    monkeypatch.setattr(exchange_api, "ensure_demo_balances", fake_ensure_demo_balances)
+    monkeypatch.setattr(exchange_api, "fetch_all", fake_fetch_all)
     app.dependency_overrides[get_db] = fake_db
     app.dependency_overrides[exchange_api.exchange_auth] = lambda: ({"account": "alice"}, "token")
     try:
         client = TestClient(app)
+        overview = client.get("/exchange/market/overview")
         orderbook = client.get("/exchange/account/orderbook", params={"symbol": "BTCUSDT"})
         assets = client.get("/exchange/account/assets")
         orders = client.get("/exchange/account/orders", params={"status": "open"})
+        ledger = client.get("/exchange/account/ledger")
+        history = client.get("/exchange/pay/history")
         merchants = client.get("/exchange/pay/merchants", params={"side": "buy"})
+        next_orderbook = client.get("/exchange/account/orderbook", params={"symbol": "BTCUSDT"})
     finally:
         app.dependency_overrides.pop(get_db, None)
         app.dependency_overrides.pop(exchange_api.exchange_auth, None)
@@ -49,9 +109,80 @@ def test_exchange_orderbook_and_empty_assets_routes(monkeypatch):
     assert orderbook.json()["data"]["source"] == "demo"
     assert len(orderbook.json()["data"]["asks"]) == 10
     assert len(orderbook.json()["data"]["bids"]) == 10
-    assert assets.json() == {"code": 200, "msg": "success", "data": []}
-    assert orders.json() == {"code": 200, "msg": "success", "data": []}
-    assert merchants.json() == {"code": 200, "msg": "success", "data": []}
+    btc_quote = next(item for item in overview.json()["data"] if item["symbol"] == "BTCUSDT")
+    assert orderbook.json()["data"]["midPrice"] == btc_quote["price"]
+    assert orderbook.json()["data"]["asks"][0]["price"] > btc_quote["price"]
+    assert orderbook.json()["data"]["bids"][0]["price"] < btc_quote["price"]
+    assert orderbook.json()["data"]["asks"] != next_orderbook.json()["data"]["asks"]
+    assert assets.json()["data"][0]["asset"] == "USDT"
+    assert assets.json()["data"][0]["price"] == 1
+    assert orders.json()["code"] == 200
+    assert orders.json()["data"][0]["source"] == "sample"
+    assert ledger.json()["data"][0]["source"] == "sample"
+    assert history.json()["data"][0]["source"] == "sample"
+    assert merchants.json()["code"] == 200
+    assert len(merchants.json()["data"]) == 8
+    assert all(item["source"] == "demo" for item in merchants.json()["data"])
+
+
+def test_quick_trade_rejects_unsupported_and_mispriced_pairs(monkeypatch):
+    captured = []
+
+    async def fake_db():
+        yield object()
+
+    async def fake_execute(_db, _sql, params):
+        captured.append(params)
+
+    monkeypatch.setattr(exchange_api, "execute", fake_execute)
+    app.dependency_overrides[get_db] = fake_db
+    app.dependency_overrides[exchange_api.exchange_auth] = lambda: (
+        {"account": "alice"},
+        "token",
+    )
+    try:
+        client = TestClient(app)
+        unsupported = client.post(
+            "/exchange/pay/createBuy",
+            json={
+                "pay_type": "buy",
+                "to_type": "CNY",
+                "to_value": 100,
+                "get_type": "USDT",
+                "get_value": 100,
+            },
+        )
+        mispriced = client.post(
+            "/exchange/pay/createBuy",
+            json={
+                "pay_type": "buy",
+                "to_type": "CNY",
+                "to_value": 100,
+                "get_type": "BTC",
+                "get_value": 1,
+            },
+        )
+        valid = client.post(
+            "/exchange/pay/createBuy",
+            json={
+                "pay_type": "buy",
+                "to_type": "CNY",
+                "to_value": 713,
+                "get_type": "BTC",
+                "get_value": 0.0008474,
+            },
+        )
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        app.dependency_overrides.pop(exchange_api.exchange_auth, None)
+
+    assert unsupported.json()["code"] == 7102
+    assert mispriced.json()["code"] == 7103
+    assert valid.json()["code"] == 200
+    assert len(captured) == 1
+    assert captured[0][2] == "buy"
+    assert captured[0][3] == "CNY"
+    assert captured[0][5] == "BTC"
 
 
 def test_assistant_order_tool_is_scoped_to_authenticated_account(monkeypatch):

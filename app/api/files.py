@@ -27,6 +27,31 @@ def safe_upload_id(value: str) -> str | None:
     return value
 
 
+async def ensure_file_owner_schema(db: AsyncSession):
+    await execute(db, """CREATE TABLE IF NOT EXISTS bigdata_file_owners (
+        owner_id VARCHAR(80) NOT NULL,file_hash VARCHAR(64) NOT NULL,tus_id VARCHAR(255) NOT NULL,
+        created_at DATETIME,PRIMARY KEY(owner_id,file_hash),KEY idx_bigdata_file_owner_tus (tus_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""")
+    await execute(db, """CREATE TABLE IF NOT EXISTS bigdata_upload_owners (
+        upload_id VARCHAR(255) PRIMARY KEY,owner_id VARCHAR(80) NOT NULL,created_at DATETIME,
+        KEY idx_bigdata_upload_owner (owner_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""")
+
+
+async def claim_upload_id(db: AsyncSession, upload_id: str, owner_id: str):
+    row = await fetch_one(db, "SELECT owner_id FROM bigdata_upload_owners WHERE upload_id = ?", [upload_id])
+    if row and str(row["owner_id"]) != owner_id:
+        return False
+    if not row:
+        await execute(db, "INSERT INTO bigdata_upload_owners (upload_id,owner_id,created_at) VALUES (?,?,NOW())", [upload_id, owner_id])
+    return True
+
+
+async def bind_file_owner(db: AsyncSession, owner_id: str, file_hash: str, tus_id: str):
+    await execute(db, """INSERT INTO bigdata_file_owners (owner_id,file_hash,tus_id,created_at)
+        VALUES (?,?,?,NOW()) ON DUPLICATE KEY UPDATE tus_id=VALUES(tus_id)""", [owner_id, file_hash, tus_id])
+
+
 @router.get("/internal/auth-check")
 async def check_tusd_request_auth(request: Request, db: AsyncSession = Depends(get_db)):
     try:
@@ -99,6 +124,7 @@ async def upload_file(
     db: AsyncSession = Depends(get_db),
 ):
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
+    await ensure_file_owner_schema(db)
     upload_id = str(uuid.uuid4())
     destination = settings.upload_dir / upload_id
     digest = hashlib.sha256()
@@ -115,8 +141,7 @@ async def upload_file(
                 await output.write(chunk)
         original_name = Path(file.filename or upload_id).name
         stored_name = name or filename or original_name or upload_id
-        supplied_hash = (hash or "").strip()
-        file_hash = supplied_hash if len(supplied_hash) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in supplied_hash) else digest.hexdigest()
+        file_hash = digest.hexdigest()
         extension = (extension or "").strip()
         if extension.lower() in {"undefined", "null"}:
             extension = ""
@@ -124,6 +149,7 @@ async def upload_file(
         existing = await fetch_one(db, "SELECT hash,tus_id FROM file_table WHERE hash = ? LIMIT 1", [file_hash])
         if existing and existing.get("tus_id") and existing["tus_id"] != upload_id:
             destination.unlink(missing_ok=True)
+            await bind_file_owner(db, str(auth[0]["id"]), file_hash, str(existing["tus_id"]))
             return {
                 "code": 200, "msg": "success",
                 "data": {"existed": True, "hash": file_hash, "tus_id": existing["tus_id"]},
@@ -135,6 +161,7 @@ async def upload_file(
                extension=VALUES(extension),size=VALUES(size),time=VALUES(time)""",
             [file_hash, upload_id, stored_name, extension, size],
         )
+        await bind_file_owner(db, str(auth[0]["id"]), file_hash, upload_id)
         return {
             "code": 200,
             "msg": "success",
@@ -168,7 +195,14 @@ async def upload_chunk(
     if total_chunks < 1 or chunk_index < 0 or chunk_index >= total_chunks:
         return JSONResponse(status_code=400, content={"code": 7001, "msg": "invalid chunk index"})
 
+    await ensure_file_owner_schema(db)
+    if not await claim_upload_id(db, safe_id, str(auth[0]["id"])):
+        return JSONResponse(status_code=403, content={"code": 7006, "msg": "upload belongs to another user"})
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
+    await ensure_file_owner_schema(db)
+    upload_owner = await fetch_one(db, "SELECT owner_id FROM bigdata_upload_owners WHERE upload_id = ?", [safe_id])
+    if not upload_owner or str(upload_owner["owner_id"]) != str(auth[0]["id"]):
+        return JSONResponse(status_code=403, content={"code": 7006, "msg": "upload session not found"})
     part_path = settings.upload_dir / f"{safe_id}.part"
 
     # Reject if the accumulated file already exceeds the max size.
@@ -213,7 +247,9 @@ async def complete_upload(
     if not part_path.is_file():
         # Already finalized or never started.
         if final_path.is_file():
-            row = await fetch_one(db, "SELECT * FROM file_table WHERE tus_id = ? LIMIT 1", [safe_id])
+            row = await fetch_one(db, """SELECT f.* FROM file_table f
+                INNER JOIN bigdata_file_owners o ON o.file_hash=f.hash
+                WHERE f.tus_id = ? AND o.owner_id = ? LIMIT 1""", [safe_id, auth[0]["id"]])
             if row:
                 return {"code": 200, "msg": "success", "data": {**row, "duplicate": False}}
         return JSONResponse(status_code=404, content={"code": 404, "msg": "upload not found"})
@@ -252,6 +288,8 @@ async def complete_upload(
                 part_path.unlink(missing_ok=True)
             except OSError:
                 pass
+            await bind_file_owner(db, str(auth[0]["id"]), file_hash, existing_tus_id)
+            await execute(db, "DELETE FROM bigdata_upload_owners WHERE upload_id = ?", [safe_id])
             return {"code": 200, "msg": "success", "data": {**existing, "duplicate": True}}
 
     # Move part file to final location and write a small metadata sidecar.
@@ -281,6 +319,8 @@ async def complete_upload(
                extension=VALUES(extension),size=VALUES(size),time=VALUES(time)""",
             [file_hash, safe_id, stored_name, extension, size, created_at],
         )
+        await bind_file_owner(db, str(auth[0]["id"]), file_hash, safe_id)
+        await execute(db, "DELETE FROM bigdata_upload_owners WHERE upload_id = ?", [safe_id])
     except Exception:
         await db.rollback()
         try:
@@ -294,11 +334,14 @@ async def complete_upload(
     return {"code": 200, "msg": "success", "data": {**(saved or {}), "duplicate": False}}
 
 
-async def uploaded_file_response(tus_id: str, db: AsyncSession):
+async def uploaded_file_response(tus_id: str, owner_id: str, db: AsyncSession):
+    await ensure_file_owner_schema(db)
     safe_id = safe_upload_id(tus_id)
     if not safe_id:
         return JSONResponse(status_code=404, content={"code": 404, "msg": "file not found"})
-    row = await fetch_one(db, "SELECT name FROM file_table WHERE tus_id = ? LIMIT 1", [safe_id])
+    row = await fetch_one(db, """SELECT f.name FROM file_table f
+        INNER JOIN bigdata_file_owners o ON o.file_hash=f.hash
+        WHERE f.tus_id = ? AND o.owner_id = ? LIMIT 1""", [safe_id, owner_id])
     file_path = settings.upload_dir / safe_id
     if not row or not file_path.is_file():
         return JSONResponse(status_code=404, content={"code": 404, "msg": "file not found"})
@@ -311,7 +354,8 @@ async def download_uploaded_file(
     auth=Depends(auth_dependency("bigdata")),
     db: AsyncSession = Depends(get_db),
 ):
-    return await uploaded_file_response(tus_id, db)
+    await ensure_file_owner_schema(db)
+    return await uploaded_file_response(tus_id, str(auth[0]["id"]), db)
 
 
 @router.post("/download/{tus_id}")
@@ -322,5 +366,5 @@ async def download_uploaded_file_form(
 ):
     body = await request_data(request)
     token = str(body.get("token") or "").strip()
-    await authenticate(f"Bearer {token}" if token else None, db, "bigdata")
-    return await uploaded_file_response(tus_id, db)
+    auth = await authenticate(f"Bearer {token}" if token else None, db, "bigdata")
+    return await uploaded_file_response(tus_id, str(auth[0]["id"]), db)

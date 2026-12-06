@@ -56,7 +56,7 @@ async def uploaded_file_download(
     auth=Depends(auth_dependency("bigdata")),
     db=Depends(get_db),
 ):
-    return await files.uploaded_file_response(tus_id, db)
+    return await files.uploaded_file_response(tus_id, str(auth[0]["id"]), db)
 
 
 async def poll_payment_status(websocket: WebSocket, order_id: str, account: str):
