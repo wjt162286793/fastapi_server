@@ -5,6 +5,31 @@ import uuid
 from app.api import bigdata
 
 
+def test_default_asset_initialization_copies_templates_per_user(monkeypatch):
+    statements = []
+
+    async def execute(_db, sql, params=None):
+        statements.append((sql, params))
+        return 1
+
+    monkeypatch.setattr(bigdata, "execute", execute)
+
+    copied = asyncio.run(bigdata.initialize_user_default_assets(object(), "user-123"))
+
+    assert set(copied) == {
+        "ai_property_table",
+        "physical_assets",
+        "crypto_assets",
+        "bigdata_assets",
+    }
+    assert len(statements) == 4
+    for sql, params in statements:
+        assert "INSERT IGNORE" in sql
+        assert "SHA2(CONCAT(?, ':', id),256)" in sql
+        assert "owner_id IN ('system','0','')" in sql
+        assert params == ["user-123", "user-123"]
+
+
 def test_per_user_demo_seeds_ignore_duplicate_ids(monkeypatch):
     seeded_ids = set()
     insert_attempts = []

@@ -5,14 +5,13 @@ from fastapi.responses import PlainTextResponse
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import auth_dependency, build_user_info, login_by_password, register_user
+from app.core.auth import auth_dependency, build_user_info, login_by_password, register_user, revoke_access_token
 from app.core.db import get_db
 from app.schemas.auth import LoginRequest, RegisterRequest
 
 
 router = APIRouter()
 protected_auth = auth_dependency()
-
 
 async def request_data(request: Request) -> dict[str, Any]:
     content_type = request.headers.get("content-type", "")
@@ -34,7 +33,8 @@ async def login(request: Request, db: AsyncSession = Depends(get_db)):
         body = LoginRequest.model_validate(await request_data(request))
     except ValidationError:
         return {"code": 7004, "msg": "账号或密码不能为空"}
-    result = await login_by_password(db, body.account, body.password, body.appName)
+    client_ip = request.client.host if request.client else None
+    result = await login_by_password(db, body.account, body.password, body.appName, client_ip)
     result.pop("ok", None)
     return result
 
@@ -57,6 +57,7 @@ async def auth_user_info(auth=Depends(protected_auth)):
 
 @router.post("/auth/logout")
 async def logout(auth=Depends(protected_auth)):
+    await revoke_access_token(auth[1])
     return {"code": 200, "msg": "success"}
 
 
@@ -70,10 +71,11 @@ async def portal_index():
 async def portal_login(request: Request, db: AsyncSession = Depends(get_db)):
     body = await request_data(request)
     account = str(body.get("account") or "").strip()
-    password = str(body.get("password") or "").strip()
+    password = str(body.get("password") or "")
     if not account or not password:
         return {"code": 7004, "msg": "账号或密码不能为空"}
-    result = await login_by_password(db, account, password)
+    client_ip = request.client.host if request.client else None
+    result = await login_by_password(db, account, password, client_ip=client_ip)
     result.pop("ok", None)
     return result
 
@@ -91,13 +93,14 @@ async def devops_login(request: Request, db: AsyncSession = Depends(get_db)):
     password = str(body.get("password") or "")
     if not account or not password:
         return {"code": 7004, "msg": "账号或密码不能为空"}
-    result = await login_by_password(db, account, password, "devops")
+    client_ip = request.client.host if request.client else None
+    result = await login_by_password(db, account, password, client_ip=client_ip)
     result.pop("ok", None)
     return result
 
 
 @router.get("/devops/userInfo")
-async def devops_user_info(auth=Depends(auth_dependency("devops"))):
+async def devops_user_info(auth=Depends(auth_dependency())):
     user, token = auth
     return {"code": 200, "msg": "success", "data": build_user_info(user, token)}
 

@@ -110,7 +110,7 @@ async def authorize_tusd_upload(request: Request, db: AsyncSession = Depends(get
 
 @router.get("/health")
 async def upload_health():
-    return {"status": "OK", "uploadDir": str(settings.upload_dir), "maxSize": MAX_SIZE}
+    return {"status": "OK", "maxSize": MAX_SIZE}
 
 
 @router.post("/upload")

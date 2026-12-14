@@ -9,7 +9,9 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api import ai, auth, bigdata, exchange, files
+from app.devops import api as devops_api
 from app.config import PROJECT_ROOT, settings
+from app.core.cache import close_redis, get_redis
 from app.core.auth import AuthFailure, auth_dependency, authenticate
 from app.core.db import SessionLocal, engine, fetch_one, get_db
 
@@ -17,8 +19,14 @@ from app.core.db import SessionLocal, engine, fetch_one, get_db
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
-    yield
-    await engine.dispose()
+    redis = get_redis()
+    try:
+        if redis is not None:
+            await redis.ping()
+        yield
+    finally:
+        await close_redis()
+        await engine.dispose()
 
 
 app = FastAPI(title=settings.app_name, version=settings.app_version, lifespan=lifespan)
@@ -48,6 +56,7 @@ app.include_router(bigdata.router, prefix="/bigdata")
 app.include_router(files.router, prefix="/fileMode")
 app.include_router(ai.aisys_router, prefix="/aisys")
 app.include_router(ai.assistant_router, prefix="/assistant")
+app.include_router(devops_api.router, prefix="/devops")
 
 
 @app.get("/uploadFile/{tus_id}")

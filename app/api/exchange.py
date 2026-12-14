@@ -60,10 +60,11 @@ pay_channels = {"zfb", "wx"}
 async def exchange_login(request: Request, db: AsyncSession = Depends(get_db)):
     body = await request_data(request)
     account = str(body.get("account") or "").strip()
-    password = str(body.get("password") or "").strip()
+    password = str(body.get("password") or "")
     if not account or not password:
         return {"code": 7004, "msg": "账号或密码不能为空"}
-    result = await login_by_password(db, account, password, "exchange")
+    client_ip = request.client.host if request.client else None
+    result = await login_by_password(db, account, password, "exchange", client_ip)
     result.pop("ok", None)
     return result
 

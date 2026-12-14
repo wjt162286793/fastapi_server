@@ -4,6 +4,7 @@ import hmac
 import json
 import time
 import uuid
+from hashlib import sha256
 from typing import Any
 
 import jwt
@@ -12,8 +13,10 @@ from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatc
 from fastapi import Depends, Header
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from redis.exceptions import RedisError
 
 from app.config import settings
+from app.core.cache import get_redis
 from app.core.db import execute, fetch_one, get_db
 
 
@@ -58,7 +61,10 @@ def _b64decode(value: str) -> bytes:
 
 
 def _sign(value: str) -> str:
-    return hmac.new(settings.auth_token_secret.encode(), value.encode(), hashlib.sha256).hexdigest()
+    secret = settings.auth_token_secret.encode()
+    if len(secret) < 32:
+        raise ValueError("AUTH_TOKEN_SECRET must contain at least 32 bytes")
+    return hmac.new(secret, value.encode(), hashlib.sha256).hexdigest()
 
 
 def _hash_password(password: str, salt: str) -> str:
@@ -167,7 +173,13 @@ def _decode_access_token(token: str) -> dict[str, Any]:
 
 def _decode_legacy_token(token: str) -> dict[str, Any]:
     parts = token.split(".")
-    if len(parts) != 2 or not hmac.compare_digest(parts[1], _sign(parts[0])):
+    if len(parts) != 2:
+        raise AuthFailure(7002, "token已失效")
+    try:
+        signature = _sign(parts[0])
+    except ValueError:
+        raise AuthFailure(7002, "token已失效")
+    if not hmac.compare_digest(parts[1], signature):
         raise AuthFailure(7002, "token已失效")
     try:
         payload = json.loads(_b64decode(parts[0]))
@@ -178,10 +190,35 @@ def _decode_legacy_token(token: str) -> dict[str, Any]:
     return payload
 
 
-async def login_by_password(db: AsyncSession, account: str, password: str, app_name: str | None = None) -> dict[str, Any]:
-    user = await find_user(db, account=account.strip().lower())
+async def login_by_password(
+    db: AsyncSession,
+    account: str,
+    password: str,
+    app_name: str | None = None,
+    client_ip: str | None = None,
+) -> dict[str, Any]:
+    normalized_account = account.strip().lower()
+    redis = get_redis()
+    rate_identity = f"{client_ip or 'unknown'}:{normalized_account}"
+    rate_key = f"auth:login:{sha256(rate_identity.encode()).hexdigest()}"
+    if redis is not None:
+        try:
+            attempts = await redis.incr(rate_key)
+            if attempts == 1:
+                await redis.expire(rate_key, settings.auth_login_attempt_window)
+            if attempts > settings.auth_login_attempt_limit:
+                return {"ok": False, "code": 7009, "msg": "登录尝试过于频繁，请稍后再试"}
+        except RedisError:
+            return {"ok": False, "code": 7500, "msg": "认证服务暂不可用"}
+
+    user = await find_user(db, account=normalized_account)
     if not user or not _verify_password(password, user):
         return {"ok": False, "code": 7003, "msg": "账号密码错误"}
+    if redis is not None:
+        try:
+            await redis.delete(rate_key)
+        except RedisError:
+            return {"ok": False, "code": 7500, "msg": "认证服务暂不可用"}
     if user["status"] != 1:
         return {"ok": False, "code": 7005, "msg": "账号已被禁用"}
     if app_name and app_name not in user["appRuleList"]:
@@ -260,12 +297,36 @@ async def authenticate(
     if not token:
         raise AuthFailure(7001, "未提供认证token")
     payload = _decode_access_token(token) if token.count(".") == 2 else _decode_legacy_token(token)
+    redis = get_redis()
+    if redis is not None:
+        try:
+            if await redis.exists(f"auth:revoked:{sha256(token.encode()).hexdigest()}"):
+                raise AuthFailure(7002, "token已失效")
+        except RedisError:
+            raise AuthFailure(7500, "认证服务暂不可用")
     user = await find_user(db, user_id=str(payload.get("uid") or payload.get("sub") or ""))
     if not user or user["status"] != 1:
         raise AuthFailure(7002, "token已失效")
     if app_name and app_name not in user["appRuleList"]:
         raise AuthFailure(7006, "当前账号无权限访问该系统")
     return user, token
+
+
+async def revoke_access_token(token: str) -> None:
+    redis = get_redis()
+    if redis is None:
+        return
+    payload = _decode_access_token(token) if token.count(".") == 2 else _decode_legacy_token(token)
+    remaining = int(payload.get("exp") or 0) - int(time.time())
+    if remaining > 0:
+        try:
+            await redis.set(
+                f"auth:revoked:{sha256(token.encode()).hexdigest()}",
+                "1",
+                ex=remaining,
+            )
+        except RedisError:
+            raise AuthFailure(7500, "认证服务暂不可用")
 
 
 def auth_dependency(app_name: str | None = None):

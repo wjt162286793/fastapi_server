@@ -18,7 +18,12 @@ from app.core.db import fetch_all, fetch_one, get_db
 
 aisys_router = APIRouter(dependencies=[Depends(auth_dependency("aisystem"))])
 assistant_router = APIRouter()
-sessions: dict[str, list[dict[str, Any]]] = {}
+sessions: dict[tuple[str, str], list[dict[str, Any]]] = {}
+
+
+def get_session_history(user_id: str | int, session_id: str) -> list[dict[str, Any]]:
+    """Keep in-memory assistant history isolated by authenticated user."""
+    return sessions.setdefault((str(user_id), session_id), [])
 
 
 def event_stream_error(message: str):
@@ -173,7 +178,9 @@ async def assistant_chat(
     if not message:
         return {"code": 400, "msg": "message不能为空"}
     session_id = str(body.get("session_id") or "").strip() or f"s_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
-    history = sessions.setdefault(session_id, [])
+    if len(session_id) > 128:
+        return {"code": 400, "msg": "session_id长度不能超过128"}
+    history = get_session_history(auth[0]["id"], session_id)
     citations = retrieve(message)
     citation_refs = [{"id": item["id"], "source": item["source"]} for item in citations]
     if not settings.ai_api_key:
@@ -194,7 +201,11 @@ async def assistant_chat(
             messages.append(assistant_message.model_dump(exclude_none=True))
             if not assistant_message.tool_calls:
                 reply = assistant_message.content or ""
-                sessions[session_id] = [*history, {"role": "user", "content": message}, {"role": "assistant", "content": reply}][-12:]
+                sessions[(str(auth[0]["id"]), session_id)] = [
+                    *history,
+                    {"role": "user", "content": message},
+                    {"role": "assistant", "content": reply},
+                ][-12:]
                 return {"code": 200, "msg": "success", "data": {"session_id": session_id, "reply": reply, "citations": citation_refs}}
             for call in assistant_message.tool_calls:
                 try:

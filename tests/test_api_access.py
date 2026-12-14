@@ -7,6 +7,8 @@ from starlette.websockets import WebSocketDisconnect
 from app.api import ai as ai_api
 from app.api import exchange as exchange_api
 from app.core.db import get_db
+from app.devops import api as devops_api
+from app.devops.store import store as devops_store
 from app.main import app
 
 
@@ -202,6 +204,20 @@ def test_assistant_order_tool_is_scoped_to_authenticated_account(monkeypatch):
     assert captured["params"] == ["order-123", "alice"]
 
 
+def test_assistant_session_history_is_scoped_to_authenticated_user():
+    ai_api.sessions.clear()
+
+    alice_history = ai_api.get_session_history("user-1", "shared-session")
+    alice_history.append({"role": "user", "content": "alice private"})
+    bob_history = ai_api.get_session_history("user-2", "shared-session")
+
+    assert bob_history == []
+    assert ai_api.get_session_history("user-1", "shared-session") == [
+        {"role": "user", "content": "alice private"}
+    ]
+    ai_api.sessions.clear()
+
+
 def test_assistant_chat_requires_aisystem_auth():
     async def fake_db():
         yield object()
@@ -214,6 +230,37 @@ def test_assistant_chat_requires_aisystem_auth():
 
     assert response.status_code == 200
     assert response.json()["code"] == 7001
+
+
+def test_devops_form_instance_uses_authenticated_creator_and_existing_template():
+    user = {"id": "user-1", "account": "alice", "displayName": "Alice"}
+    app.dependency_overrides[devops_api.require_auth] = lambda: (user, "token")
+    template_key = next(iter(devops_store.form_templates))
+    try:
+        client = TestClient(app)
+        response = client.post(
+            "/devops/form-instances",
+            json={
+                "templateKey": template_key,
+                "values": {"field": "value"},
+                "createdBy": "forged user",
+            },
+        )
+        missing_template = client.post(
+            "/devops/form-instances",
+            json={"templateKey": "missing-template", "values": {}},
+        )
+        invalid_values = client.post(
+            "/devops/form-instances",
+            json={"templateKey": template_key, "values": []},
+        )
+    finally:
+        app.dependency_overrides.pop(devops_api.require_auth, None)
+        devops_store.reset()
+
+    assert response.json()["data"]["createdBy"] == "Alice"
+    assert missing_template.json()["code"] == 7404
+    assert invalid_values.json()["code"] == 7004
 
 
 def test_file_upload_and_download_routes_require_bigdata_auth():
@@ -239,6 +286,13 @@ def test_file_upload_and_download_routes_require_bigdata_auth():
         app.dependency_overrides.pop(get_db, None)
 
     assert [response.json()["code"] for response in responses] == [7001] * 6
+
+
+def test_upload_health_does_not_disclose_server_filesystem_path():
+    response = TestClient(app).get("/fileMode/health")
+
+    assert response.json()["status"] == "OK"
+    assert "uploadDir" not in response.json()
 
 
 def test_payment_websocket_rejects_missing_token():

@@ -52,7 +52,9 @@ mysql+aiomysql://用户名:密码@主机:3306/intergration?charset=utf8mb4
 
 统一认证接口仍返回原有的 `code`、`msg`、`data` 结构，受保护接口使用 `Authorization: Bearer <token>`。`POST /auth/register` 要求 8 至 128 位密码，密码以 Argon2id 哈希存储；已有 PBKDF2 账号在成功登录后逐步升级。`POST /auth/login` 返回 HS256 JWT，默认有效期 12 小时，可由 `JWT_ACCESS_TOKEN_EXPIRES_IN` 配置；迁移期间仍验证旧 HMAC token。
 
-主应用、交易所、大数据与 AI 共用 `intergration_token`，前端请求统一携带 Bearer token。自助注册只获得 `main`、`exchange`、`bigdata`、`aisystem` 权限；DevOps 不开放自助注册，`/devops/login` 与 `/devops/userInfo` 均要求数据库用户具备单独授予的 `devops` 权限。
+主应用、交易所、大数据与 AI 共用 `intergration_token`，前端请求统一携带 Bearer token。自助注册的应用规则为 `main`、`exchange`、`bigdata`、`aisystem`。按当前原型决策，DevOps 接口只校验登录 token，不单独要求 `devops` scope；因此所有已登录用户都可访问 DevOps 演示接口，不能将当前权限管理页视为生产级 RBAC。
+
+DevOps 模块使用进程内存和静态 seed 数据，服务重启后写入恢复为初始数据；流水线与编排执行返回模拟结果，不会连接真实 Git、构建器或部署主机。它适合展示页面、接口联调与表单配置器，不适合承载生产资源或执行真实部署。
 
 ## 配置
 

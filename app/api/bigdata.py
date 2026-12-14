@@ -39,12 +39,14 @@ async def ensure_bigdata_schema(db: AsyncSession):
 async def initialize_bigdata_schema(db: AsyncSession):
     statements = [
         """CREATE TABLE IF NOT EXISTS ai_property_table (
-            id VARCHAR(80) PRIMARY KEY,cname VARCHAR(255),ename VARCHAR(255),type VARCHAR(100),level INT,
+            id VARCHAR(80) PRIMARY KEY,owner_id VARCHAR(80) NOT NULL DEFAULT 'system',
+            cname VARCHAR(255),ename VARCHAR(255),type VARCHAR(100),level INT,
             tags TEXT,department_ename VARCHAR(255),update_time DATETIME,create_time DATETIME,remark TEXT,
             status VARCHAR(50),input_price INT DEFAULT 0,output_price INT DEFAULT 0,context_length INT DEFAULT 0
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""",
         """CREATE TABLE IF NOT EXISTS physical_assets (
-            id VARCHAR(80) PRIMARY KEY,name VARCHAR(255),category VARCHAR(100),brand VARCHAR(100),model VARCHAR(100),
+            id VARCHAR(80) PRIMARY KEY,owner_id VARCHAR(80) NOT NULL DEFAULT 'system',
+            name VARCHAR(255),category VARCHAR(100),brand VARCHAR(100),model VARCHAR(100),
             serial_number VARCHAR(255),remark TEXT,img TEXT,purchase_date DATE,purchase_price DOUBLE DEFAULT 0,
             created_at DATETIME,updated_at DATETIME
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""",
@@ -55,11 +57,12 @@ async def initialize_bigdata_schema(db: AsyncSession):
             volume_24h DECIMAL(30,2) NOT NULL DEFAULT 0,circulating_supply DECIMAL(30,4) NOT NULL DEFAULT 0,
             total_supply DECIMAL(30,4) NOT NULL DEFAULT 0,all_time_high DOUBLE NOT NULL DEFAULT 0,
             all_time_low DOUBLE NOT NULL DEFAULT 0,is_favorite TINYINT NOT NULL DEFAULT 0,
-            owner_id BIGINT NOT NULL DEFAULT 0,status VARCHAR(50),created_at DATETIME,updated_at DATETIME,
-            UNIQUE KEY uk_bigdata_crypto_symbol (symbol)
+            owner_id VARCHAR(80) NOT NULL DEFAULT 'system',status VARCHAR(50),created_at DATETIME,updated_at DATETIME,
+            UNIQUE KEY uk_bigdata_crypto_owner_symbol (owner_id,symbol)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""",
         """CREATE TABLE IF NOT EXISTS bigdata_assets (
-            id VARCHAR(80) PRIMARY KEY,name VARCHAR(255),price DOUBLE DEFAULT 0,source VARCHAR(255),
+            id VARCHAR(80) PRIMARY KEY,owner_id VARCHAR(80) NOT NULL DEFAULT 'system',
+            name VARCHAR(255),price DOUBLE DEFAULT 0,source VARCHAR(255),
             tags TEXT,type VARCHAR(80),category VARCHAR(120),level INT DEFAULT 3,status VARCHAR(50),
             liable_name VARCHAR(120),description TEXT,create_time DATETIME,update_time DATETIME,
             is_demo TINYINT NOT NULL DEFAULT 0,KEY idx_bigdata_assets_updated (update_time)
@@ -145,6 +148,24 @@ async def initialize_bigdata_schema(db: AsyncSession):
     ]
     for statement in statements:
         await execute(db, statement)
+    for table in ("ai_property_table", "physical_assets", "crypto_assets", "bigdata_assets"):
+        existing_columns = await fetch_all(db, f"SHOW COLUMNS FROM {table}")
+        if "owner_id" not in {str(item.get("Field")) for item in existing_columns}:
+            await execute(
+                db,
+                f"ALTER TABLE {table} ADD COLUMN owner_id VARCHAR(80) NOT NULL DEFAULT 'system'",
+            )
+    await execute(db, "ALTER TABLE crypto_assets MODIFY owner_id VARCHAR(80) NOT NULL DEFAULT 'system'")
+    await execute(db, "UPDATE crypto_assets SET owner_id='system' WHERE owner_id='0'")
+    crypto_indexes = await fetch_all(db, "SHOW INDEX FROM crypto_assets")
+    index_names = {str(item.get("Key_name")) for item in crypto_indexes}
+    if "uk_bigdata_crypto_symbol" in index_names:
+        await execute(db, "ALTER TABLE crypto_assets DROP INDEX uk_bigdata_crypto_symbol")
+    if "uk_bigdata_crypto_owner_symbol" not in index_names:
+        await execute(
+            db,
+            "ALTER TABLE crypto_assets ADD UNIQUE KEY uk_bigdata_crypto_owner_symbol (owner_id,symbol)",
+        )
     # Expand legacy columns so UUID accounts and current demo copy can be stored.
     for table in ("todo_table", "sys_msg_table", "flow_chart_table", "org_chart_table"):
         await execute(db, f"ALTER TABLE {table} MODIFY user_id VARCHAR(80) NOT NULL")
@@ -190,8 +211,8 @@ async def seed_bigdata_catalog(db: AsyncSession):
             (id,name,category,brand,model,serial_number,remark,img,purchase_date,purchase_price,created_at,updated_at)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"""),
         ("crypto_assets", "SELECT COUNT(1) AS total FROM crypto_assets", [
-            ["virtual-btc-demo", "BTC-DEMO", "比特币（演示）", "Bitcoin", "coin", "", 8, 680000, 1.8, 0, 0, 21000000, 21000000, 680000, 600000, 0, 0, "应用中", now_text(), now_text()],
-            ["virtual-eth-demo", "ETH-DEMO", "以太坊（演示）", "Ethereum", "coin", "", 18, 18000, -0.6, 0, 0, 120000000, 120000000, 18000, 16000, 0, 0, "应用中", now_text(), now_text()],
+            ["virtual-btc-demo", "BTC-DEMO", "比特币（演示）", "Bitcoin", "coin", "", 8, 680000, 1.8, 0, 0, 21000000, 21000000, 680000, 600000, 0, "system", "应用中", now_text(), now_text()],
+            ["virtual-eth-demo", "ETH-DEMO", "以太坊（演示）", "Ethereum", "coin", "", 18, 18000, -0.6, 0, 0, 120000000, 120000000, 18000, 16000, 0, "system", "应用中", now_text(), now_text()],
         ], """INSERT INTO crypto_assets
             (id,symbol,name,chain,type,contract_address,decimals,current_price,price_change_24h,market_cap,volume_24h,
              circulating_supply,total_supply,all_time_high,all_time_low,is_favorite,owner_id,status,created_at,updated_at)
@@ -339,6 +360,35 @@ async def prepare_bigdata_request(
     return auth
 
 
+async def initialize_user_default_assets(db: AsyncSession, user_id: str) -> dict[str, int]:
+    templates = {
+        "ai_property_table": (
+            "cname,ename,type,level,tags,department_ename,update_time,create_time,remark,status,"
+            "input_price,output_price,context_length"
+        ),
+        "physical_assets": (
+            "name,category,brand,model,serial_number,remark,img,purchase_date,purchase_price,created_at,updated_at"
+        ),
+        "crypto_assets": (
+            "symbol,name,chain,type,contract_address,decimals,current_price,price_change_24h,market_cap,"
+            "volume_24h,circulating_supply,total_supply,all_time_high,all_time_low,is_favorite,status,created_at,updated_at"
+        ),
+        "bigdata_assets": (
+            "name,price,source,tags,type,category,level,status,liable_name,description,create_time,update_time,is_demo"
+        ),
+    }
+    copied: dict[str, int] = {}
+    for table, columns in templates.items():
+        copied[table] = await execute(
+            db,
+            f"""INSERT IGNORE INTO {table} (id,owner_id,{columns})
+                SELECT SHA2(CONCAT(?, ':', id),256),?,{columns}
+                FROM {table} WHERE owner_id IS NULL OR owner_id IN ('system','0','')""",
+            [user_id, user_id],
+        )
+    return copied
+
+
 router = APIRouter(dependencies=[Depends(prepare_bigdata_request)])
 
 
@@ -400,9 +450,25 @@ async def list_assets(
     return {"list": rows, "total": int((total_row or {}).get("total", 0)), "page": page, "pageSize": page_size}
 
 
+@router.post("/assets/initialize-defaults")
+async def initialize_default_assets(auth=Depends(bigdata_auth), db: AsyncSession = Depends(get_db)):
+    try:
+        copied = await initialize_user_default_assets(db, str(auth[0]["id"]))
+        return ok({"copied": copied})
+    except Exception:
+        await db.rollback()
+        return err(500, "default assets could not be initialized")
+
+
 @router.get("/assets")
-async def asset_catalog(name: str | None = None, type: str | None = None, status: str | None = None, db: AsyncSession = Depends(get_db)):
-    conditions, params = [], []
+async def asset_catalog(
+    name: str | None = None,
+    type: str | None = None,
+    status: str | None = None,
+    auth=Depends(bigdata_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    conditions, params = ["owner_id = ?"], [auth[0]["id"]]
     for column, value in (("name", name), ("type", type), ("status", status)):
         if value and value != "全部":
             conditions.append(f"{column} LIKE ?" if column == "name" else f"{column} = ?")
@@ -422,14 +488,18 @@ async def asset_catalog(name: str | None = None, type: str | None = None, status
 
 
 @router.post("/assets")
-async def create_catalog_asset(request: Request, db: AsyncSession = Depends(get_db)):
+async def create_catalog_asset(
+    request: Request,
+    auth=Depends(bigdata_auth),
+    db: AsyncSession = Depends(get_db),
+):
     body = await request_data(request)
     name = str(body.get("name") or "").strip()
     if not name:
         return err(7001, "name required")
     now = now_text()
     row = {
-        "id": str(uuid.uuid4()), "name": name, "price": float(body.get("price") or 0),
+        "id": str(uuid.uuid4()), "owner_id": auth[0]["id"], "name": name, "price": float(body.get("price") or 0),
         "source": str(body.get("source") or ""), "tags": json_value(body.get("tags") or []),
         "type": str(body.get("type") or "数据资产"), "category": str(body.get("category") or ""),
         "level": int(body.get("level") or 3), "status": str(body.get("status") or "应用中"),
@@ -438,8 +508,8 @@ async def create_catalog_asset(request: Request, db: AsyncSession = Depends(get_
     }
     try:
         await execute(db, """INSERT INTO bigdata_assets
-            (id,name,price,source,tags,type,category,level,status,liable_name,description,create_time,update_time,is_demo)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", list(row.values()))
+            (id,owner_id,name,price,source,tags,type,category,level,status,liable_name,description,create_time,update_time,is_demo)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", list(row.values()))
         row["tags"] = parse_json(row["tags"])
         row["demo"] = False
         row.pop("is_demo")
@@ -450,7 +520,12 @@ async def create_catalog_asset(request: Request, db: AsyncSession = Depends(get_
 
 
 @router.put("/assets/{asset_id}")
-async def update_catalog_asset(asset_id: str, request: Request, db: AsyncSession = Depends(get_db)):
+async def update_catalog_asset(
+    asset_id: str,
+    request: Request,
+    auth=Depends(bigdata_auth),
+    db: AsyncSession = Depends(get_db),
+):
     body = await request_data(request)
     allowed = ("name", "price", "source", "tags", "type", "category", "level", "status", "liable_name", "description")
     updates = [(key, json_value(body[key]) if key == "tags" else body[key]) for key in allowed if key in body]
@@ -458,9 +533,14 @@ async def update_catalog_asset(asset_id: str, request: Request, db: AsyncSession
         return err(7001, "no fields to update")
     updates.append(("update_time", now_text()))
     try:
-        affected = await execute(db, f"UPDATE bigdata_assets SET {','.join(f'{key} = ?' for key, _ in updates)} WHERE id = ?", [value for _, value in updates] + [asset_id])
+        await execute(
+            db,
+            f"UPDATE bigdata_assets SET {','.join(f'{key} = ?' for key, _ in updates)} WHERE id = ? AND owner_id = ?",
+            [value for _, value in updates] + [asset_id, auth[0]["id"]],
+        )
         row = await fetch_one(db, """SELECT id,name,price,source,tags,type,category,level,status,
-            liable_name,description,create_time,update_time,is_demo FROM bigdata_assets WHERE id = ?""", [asset_id])
+            liable_name,description,create_time,update_time,is_demo FROM bigdata_assets WHERE id = ? AND owner_id = ?""",
+            [asset_id, auth[0]["id"]])
         if not row:
             return err(7002, "asset not found")
         row["tags"] = parse_json(row.get("tags")) or []
@@ -472,9 +552,13 @@ async def update_catalog_asset(asset_id: str, request: Request, db: AsyncSession
 
 
 @router.delete("/assets/{asset_id}")
-async def delete_catalog_asset(asset_id: str, db: AsyncSession = Depends(get_db)):
+async def delete_catalog_asset(
+    asset_id: str,
+    auth=Depends(bigdata_auth),
+    db: AsyncSession = Depends(get_db),
+):
     try:
-        removed = await execute(db, "DELETE FROM bigdata_assets WHERE id = ?", [asset_id])
+        removed = await execute(db, "DELETE FROM bigdata_assets WHERE id = ? AND owner_id = ?", [asset_id, auth[0]["id"]])
         return ok({"removed": removed}) if removed else err(7002, "asset not found")
     except Exception:
         await db.rollback()
@@ -619,9 +703,11 @@ async def ai_property_list(
     tags: str | None = None,
     status: str | None = None,
     name: str | None = None,
+    auth=Depends(bigdata_auth),
     db: AsyncSession = Depends(get_db),
 ):
     filters = [
+        ("owner_id = ?", auth[0]["id"]),
         ("id LIKE ?", (f"%{id}%",) if id else None),
         ("level = ?", level),
         ("tags LIKE ?", (f"%{tags}%",) if tags else None),
@@ -641,21 +727,25 @@ async def ai_property_list(
 
 
 @router.post("/createAiProperty")
-async def create_ai_property(request: Request, db: AsyncSession = Depends(get_db)):
+async def create_ai_property(
+    request: Request,
+    auth=Depends(bigdata_auth),
+    db: AsyncSession = Depends(get_db),
+):
     body = await request_data(request)
     if not body.get("id"):
         return err(7001, "id required")
     now = now_text()
     values = [
-        body.get("id"), body.get("cname") or "", body.get("ename") or "", body.get("type") or "",
+        body.get("id"), auth[0]["id"], body.get("cname") or "", body.get("ename") or "", body.get("type") or "",
         int(body.get("level") or 3), body.get("tags") or "", body.get("department_ename") or "",
         now, now, body.get("remark") or "", body.get("status") or "",
         int(body.get("input_price") or 0), int(body.get("output_price") or 0), int(body.get("context_length") or 0),
     ]
     try:
         await execute(db, """INSERT INTO ai_property_table
-            (id,cname,ename,type,level,tags,department_ename,update_time,create_time,remark,status,input_price,output_price,context_length)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", values)
+            (id,owner_id,cname,ename,type,level,tags,department_ename,update_time,create_time,remark,status,input_price,output_price,context_length)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", values)
         return ok()
     except Exception:
         await db.rollback()
@@ -663,7 +753,11 @@ async def create_ai_property(request: Request, db: AsyncSession = Depends(get_db
 
 
 @router.post("/updateAiProperty")
-async def update_ai_property(request: Request, db: AsyncSession = Depends(get_db)):
+async def update_ai_property(
+    request: Request,
+    auth=Depends(bigdata_auth),
+    db: AsyncSession = Depends(get_db),
+):
     body = await request_data(request)
     if not body.get("id"):
         return err(7001, "id required")
@@ -675,7 +769,8 @@ async def update_ai_property(request: Request, db: AsyncSession = Depends(get_db
     ]
     try:
         affected = await execute(db, """UPDATE ai_property_table SET cname=?,ename=?,type=?,level=?,tags=?,department_ename=?,
-            update_time=?,remark=?,status=?,input_price=?,output_price=?,context_length=? WHERE id=?""", values)
+            update_time=?,remark=?,status=?,input_price=?,output_price=?,context_length=? WHERE id=? AND owner_id=?""",
+            values + [auth[0]["id"]])
         return ok() if affected else err(7002, "not found")
     except Exception:
         await db.rollback()
@@ -683,12 +778,16 @@ async def update_ai_property(request: Request, db: AsyncSession = Depends(get_db
 
 
 @router.post("/deleteAiProperty")
-async def delete_ai_property(request: Request, db: AsyncSession = Depends(get_db)):
+async def delete_ai_property(
+    request: Request,
+    auth=Depends(bigdata_auth),
+    db: AsyncSession = Depends(get_db),
+):
     body = await request_data(request)
     if not body.get("id"):
         return err(7001, "id required")
     try:
-        affected = await execute(db, "DELETE FROM ai_property_table WHERE id = ?", [body["id"]])
+        affected = await execute(db, "DELETE FROM ai_property_table WHERE id = ? AND owner_id = ?", [body["id"], auth[0]["id"]])
         return ok() if affected else err(7002, "not found")
     except Exception:
         await db.rollback()
@@ -698,9 +797,10 @@ async def delete_ai_property(request: Request, db: AsyncSession = Depends(get_db
 @router.get("/physicalAssetList")
 async def physical_asset_list(
     page: int = 1, pageSize: int = 10, id: str | None = None, name: str | None = None,
-    category: str | None = None, db: AsyncSession = Depends(get_db),
+    category: str | None = None, auth=Depends(bigdata_auth), db: AsyncSession = Depends(get_db),
 ):
     filters = [
+        ("owner_id = ?", auth[0]["id"]),
         ("id LIKE ?", (f"%{id}%",) if id else None),
         ("name LIKE ?", (f"%{name}%",) if name else None),
         ("(category = ? OR category = (SELECT label FROM physical_category_table WHERE value = ? LIMIT 1))", (category, category) if category else None),
@@ -713,20 +813,24 @@ async def physical_asset_list(
 
 
 @router.post("/createPhysicalAsset")
-async def create_physical_asset(request: Request, db: AsyncSession = Depends(get_db)):
+async def create_physical_asset(
+    request: Request,
+    auth=Depends(bigdata_auth),
+    db: AsyncSession = Depends(get_db),
+):
     body = await request_data(request)
     if not body.get("id"):
         return err(7001, "id required")
     now = now_text()
     values = [
-        body["id"], body.get("name") or "", body.get("category") or "", body.get("brand") or "", body.get("model") or "",
+        body["id"], auth[0]["id"], body.get("name") or "", body.get("category") or "", body.get("brand") or "", body.get("model") or "",
         body.get("serial_number") or "", body.get("remark") or "", body.get("img") or "", body.get("purchase_date") or datetime.now().date().isoformat(),
         float(body.get("purchase_price") or 0), now, now,
     ]
     try:
         await execute(db, """INSERT INTO physical_assets
-            (id,name,category,brand,model,serial_number,remark,img,purchase_date,purchase_price,created_at,updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", values)
+            (id,owner_id,name,category,brand,model,serial_number,remark,img,purchase_date,purchase_price,created_at,updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", values)
         return ok()
     except Exception:
         await db.rollback()
@@ -734,7 +838,11 @@ async def create_physical_asset(request: Request, db: AsyncSession = Depends(get
 
 
 @router.post("/updatePhysicalAsset")
-async def update_physical_asset(request: Request, db: AsyncSession = Depends(get_db)):
+async def update_physical_asset(
+    request: Request,
+    auth=Depends(bigdata_auth),
+    db: AsyncSession = Depends(get_db),
+):
     body = await request_data(request)
     if not body.get("id"):
         return err(7001, "id required")
@@ -745,7 +853,8 @@ async def update_physical_asset(request: Request, db: AsyncSession = Depends(get
     ]
     try:
         affected = await execute(db, """UPDATE physical_assets SET name=?,category=?,brand=?,model=?,serial_number=?,remark=?,
-            img=?,purchase_date=?,purchase_price=?,updated_at=? WHERE id=?""", values)
+            img=?,purchase_date=?,purchase_price=?,updated_at=? WHERE id=? AND owner_id=?""",
+            values + [auth[0]["id"]])
         return ok() if affected else err(7002, "not found")
     except Exception:
         await db.rollback()
@@ -753,12 +862,16 @@ async def update_physical_asset(request: Request, db: AsyncSession = Depends(get
 
 
 @router.post("/deletePhysicalAsset")
-async def delete_physical_asset(request: Request, db: AsyncSession = Depends(get_db)):
+async def delete_physical_asset(
+    request: Request,
+    auth=Depends(bigdata_auth),
+    db: AsyncSession = Depends(get_db),
+):
     body = await request_data(request)
     if not body.get("id"):
         return err(7001, "id required")
     try:
-        affected = await execute(db, "DELETE FROM physical_assets WHERE id = ?", [body["id"]])
+        affected = await execute(db, "DELETE FROM physical_assets WHERE id = ? AND owner_id = ?", [body["id"], auth[0]["id"]])
         return ok() if affected else err(7002, "not found")
     except Exception:
         await db.rollback()
@@ -768,9 +881,11 @@ async def delete_physical_asset(request: Request, db: AsyncSession = Depends(get
 @router.get("/virtualAssetList")
 async def virtual_asset_list(
     page: int = 1, pageSize: int = 10, id: str | None = None, name: str | None = None,
-    status: str | None = None, type: str | None = None, db: AsyncSession = Depends(get_db),
+    status: str | None = None, type: str | None = None, auth=Depends(bigdata_auth),
+    db: AsyncSession = Depends(get_db),
 ):
     filters = [
+        ("owner_id = ?", auth[0]["id"]),
         ("id LIKE ?", (f"%{id}%",) if id else None),
         ("name LIKE ?", (f"%{name}%",) if name else None),
         ("(status = ? OR status = (SELECT label FROM virtual_status_table WHERE value = ? LIMIT 1))", (status, status) if status else None),
@@ -789,20 +904,24 @@ async def virtual_asset_list(
 
 
 @router.post("/createVirtual")
-async def create_virtual(request: Request, db: AsyncSession = Depends(get_db)):
+async def create_virtual(
+    request: Request,
+    auth=Depends(bigdata_auth),
+    db: AsyncSession = Depends(get_db),
+):
     body = await request_data(request)
     if not body.get("id"):
         return err(7001, "id required")
     now = now_text()
     values = [
-        body["id"], body.get("symbol") or "", body.get("name") or "", body.get("chain") or "", body.get("type") or "coin",
+        body["id"], auth[0]["id"], body.get("symbol") or "", body.get("name") or "", body.get("chain") or "", body.get("type") or "coin",
         body.get("contract_address") or "", int(body.get("decimals") or 0), float(body.get("current_price") or 0),
         float(body.get("price_change_24h") or 0), body.get("status") or "", now, now,
     ]
     try:
         await execute(db, """INSERT INTO crypto_assets
-            (id,symbol,name,chain,type,contract_address,decimals,current_price,price_change_24h,status,created_at,updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", values)
+            (id,owner_id,symbol,name,chain,type,contract_address,decimals,current_price,price_change_24h,status,created_at,updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", values)
         return ok()
     except Exception:
         await db.rollback()
@@ -810,7 +929,11 @@ async def create_virtual(request: Request, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/updateVirtual")
-async def update_virtual(request: Request, db: AsyncSession = Depends(get_db)):
+async def update_virtual(
+    request: Request,
+    auth=Depends(bigdata_auth),
+    db: AsyncSession = Depends(get_db),
+):
     body = await request_data(request)
     if not body.get("id"):
         return err(7001, "id required")
@@ -821,7 +944,8 @@ async def update_virtual(request: Request, db: AsyncSession = Depends(get_db)):
     ]
     try:
         affected = await execute(db, """UPDATE crypto_assets SET symbol=?,name=?,chain=?,type=?,contract_address=?,decimals=?,
-            current_price=?,price_change_24h=?,status=?,updated_at=? WHERE id=?""", values)
+            current_price=?,price_change_24h=?,status=?,updated_at=? WHERE id=? AND owner_id=?""",
+            values + [auth[0]["id"]])
         return ok() if affected else err(7002, "not found")
     except Exception:
         await db.rollback()
@@ -829,12 +953,16 @@ async def update_virtual(request: Request, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/deleteVirtual")
-async def delete_virtual(request: Request, db: AsyncSession = Depends(get_db)):
+async def delete_virtual(
+    request: Request,
+    auth=Depends(bigdata_auth),
+    db: AsyncSession = Depends(get_db),
+):
     body = await request_data(request)
     if not body.get("id"):
         return err(7001, "id required")
     try:
-        affected = await execute(db, "DELETE FROM crypto_assets WHERE id = ?", [body["id"]])
+        affected = await execute(db, "DELETE FROM crypto_assets WHERE id = ? AND owner_id = ?", [body["id"], auth[0]["id"]])
         return ok() if affected else err(7002, "not found")
     except Exception:
         await db.rollback()
