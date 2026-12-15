@@ -23,7 +23,10 @@ sessions: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
 def get_session_history(user_id: str | int, session_id: str) -> list[dict[str, Any]]:
     """Keep in-memory assistant history isolated by authenticated user."""
-    return sessions.setdefault((str(user_id), session_id), [])
+    key = (str(user_id), session_id)
+    if key not in sessions and len(sessions) >= 512:
+        sessions.pop(next(iter(sessions)))
+    return sessions.setdefault(key, [])
 
 
 def event_stream_error(message: str):
@@ -41,7 +44,9 @@ async def ai_options():
 @aisys_router.post("")
 async def ai_stream(request: Request):
     body = await request_data(request)
-    message = body.get("message")
+    message = str(body.get("message") or "").strip()
+    if not message or len(message) > 8000:
+        return {"code": 422, "msg": "消息长度应为 1 至 8000 字符"}
     if not settings.ai_api_key:
         return event_stream_error("AI_API_KEY未配置")
 
@@ -50,7 +55,7 @@ async def ai_stream(request: Request):
         try:
             stream = await client.chat.completions.create(
                 model=settings.ai_model,
-                messages=[{"role": "system", "content": message}],
+                messages=[{"role": "user", "content": message}],
                 stream=True,
             )
             yield 'event: connected\ndata: {"status": "Stream-Started"}\n\n'
@@ -128,7 +133,7 @@ async def run_tool(db: AsyncSession, name: str, args: dict[str, Any], account: s
             return {"ok": False, "error": "缺少订单ID"}
         order = await fetch_one(
             db,
-            "SELECT * FROM pay_table WHERE id = ? AND user_from = ? LIMIT 1",
+            "SELECT id,pay_type,to_type,to_value,get_type,get_value,status,create_time,end_time FROM pay_table WHERE id = ? AND user_from = ? LIMIT 1",
             [order_id, account],
         )
         return {"ok": True, "data": order} if order else {"ok": False, "error": "订单不存在"}
@@ -175,12 +180,12 @@ async def assistant_chat(
 ):
     body = await request_data(request)
     message = str(body.get("message") or "").strip()
-    if not message:
-        return {"code": 400, "msg": "message不能为空"}
+    if not message or len(message) > 8000:
+        return {"code": 422, "msg": "消息长度应为 1 至 8000 字符"}
     session_id = str(body.get("session_id") or "").strip() or f"s_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
     if len(session_id) > 128:
         return {"code": 400, "msg": "session_id长度不能超过128"}
-    history = get_session_history(auth[0]["id"], session_id)
+    can_query_exchange = "exchange" in auth[0].get("appRuleList", [])
     citations = retrieve(message)
     citation_refs = [{"id": item["id"], "source": item["source"]} for item in citations]
     if not settings.ai_api_key:
@@ -190,12 +195,13 @@ async def assistant_chat(
             if citations else "当前未配置 AI_API_KEY，且资料库未命中相关内容。你可以补充问题细节或扩充知识库。"
         )
         return {"code": 200, "msg": "success", "data": {"session_id": session_id, "reply": fallback, "citations": citation_refs}}
+    history = get_session_history(auth[0]["id"], session_id)
     client = AsyncOpenAI(api_key=settings.ai_api_key, base_url=settings.ai_base_url)
     try:
         messages: list[Any] = [{"role": "system", "content": build_system(citations)}, *history, {"role": "user", "content": message}]
         for _ in range(3):
             response = await client.chat.completions.create(
-                model=settings.ai_model, messages=messages, tools=TOOL_DEFINITIONS, tool_choice="auto"
+                model=settings.ai_model, messages=messages, **({"tools": TOOL_DEFINITIONS, "tool_choice": "auto"} if can_query_exchange else {})
             )
             assistant_message = response.choices[0].message
             messages.append(assistant_message.model_dump(exclude_none=True))
@@ -209,6 +215,8 @@ async def assistant_chat(
                 return {"code": 200, "msg": "success", "data": {"session_id": session_id, "reply": reply, "citations": citation_refs}}
             for call in assistant_message.tool_calls:
                 try:
+                    if not can_query_exchange:
+                        raise PermissionError
                     args = json.loads(call.function.arguments or "{}")
                     result = await run_tool(db, call.function.name, args, auth[0]["account"])
                 except Exception:

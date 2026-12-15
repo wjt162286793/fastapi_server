@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -109,8 +110,10 @@ async def find_user(db: AsyncSession, account: str | None = None, user_id: str |
         )
         if row:
             return _normalize_user(row)
-    except Exception:
+    except Exception as exc:
         await db.rollback()
+        if not settings.auth_demo_fallback_enabled:
+            raise AuthFailure(7500, "认证数据库暂不可用") from exc
     if settings.auth_demo_fallback_enabled and account is not None:
         return FALLBACK_USERS.get(account)
     if settings.auth_demo_fallback_enabled and user_id is not None:
@@ -212,7 +215,7 @@ async def login_by_password(
             return {"ok": False, "code": 7500, "msg": "认证服务暂不可用"}
 
     user = await find_user(db, account=normalized_account)
-    if not user or not _verify_password(password, user):
+    if not user or not await asyncio.to_thread(_verify_password, password, user):
         return {"ok": False, "code": 7003, "msg": "账号密码错误"}
     if redis is not None:
         try:
@@ -228,7 +231,7 @@ async def login_by_password(
             await execute(
                 db,
                 "UPDATE integration_users SET password_salt = ?, password_hash = ?, updated_at = NOW() WHERE id = ?",
-                ["argon2id", password_hasher.hash(password), user["id"]],
+                ["argon2id", await asyncio.to_thread(password_hasher.hash, password), user["id"]],
             )
         except Exception:
             await db.rollback()
@@ -256,10 +259,11 @@ async def register_user(
         "displayName": (display_name or account).strip()[:64] or account,
         "status": 1,
         "passwordSalt": "argon2id",
-        "passwordHash": password_hasher.hash(password),
+        "passwordHash": await asyncio.to_thread(password_hasher.hash, password),
         "appRuleList": PUBLIC_APP_RULES.copy(),
         "_persisted": True,
     }
+    token = _create_access_token(user)
     try:
         await execute(
             db,
@@ -282,7 +286,6 @@ async def register_user(
     except Exception:
         await db.rollback()
         return {"code": 7500, "msg": "注册服务暂不可用"}
-    token = _create_access_token(user)
     return {"code": 200, "msg": "success", "data": build_user_info(user, token)}
 
 

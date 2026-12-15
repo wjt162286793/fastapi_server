@@ -132,6 +132,8 @@ def test_save_hash_accepts_frontend_payload_and_tusd_info(tmp_path, monkeypatch)
         stored_rows.append(params)
 
     async def fetch_one(_db, _sql, params):
+        if "bigdata_upload_owners" in _sql:
+            return {"owner_id": "alice"}
         return {
             "hash": params[0],
             "tus_id": upload_id,
@@ -141,6 +143,11 @@ def test_save_hash_accepts_frontend_payload_and_tusd_info(tmp_path, monkeypatch)
         }
 
     class FakeDatabase:
+        info = {}
+
+        async def commit(self):
+            pass
+
         async def rollback(self):
             pass
 

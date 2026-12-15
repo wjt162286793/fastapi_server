@@ -18,6 +18,8 @@ from app.core.db import SessionLocal, engine, fetch_one, get_db
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    if len(settings.jwt_secret_key.encode()) < 32 or settings.jwt_secret_key == settings.auth_token_secret:
+        raise RuntimeError("请配置至少 32 字节且独立的 JWT_SECRET_KEY")
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
     redis = get_redis()
     try:
@@ -80,13 +82,14 @@ async def poll_payment_status(websocket: WebSocket, order_id: str, account: str)
             if not order:
                 await websocket.send_json({"status": "not_found", "id": order_id})
                 return
-            if order and order.get("status") == "success":
-                await websocket.send_json({"status": "success", "id": order_id})
+            if order.get("status") in {"cancel", "success"}:
+                await websocket.send_json({"status": order["status"], "id": order_id})
                 return
         except WebSocketDisconnect:
             return
         except Exception:
-            pass
+            await websocket.close(code=1011, reason="payment query unavailable")
+            return
         await asyncio.sleep(2)
 
 
@@ -131,4 +134,5 @@ async def payment_status(websocket: WebSocket):
                 await polling_task
 
 
-app.mount("/", StaticFiles(directory=str(PROJECT_ROOT / "public"), html=True), name="public")
+for folder in ("html", "stylesheets"):
+    app.mount(f"/{folder}", StaticFiles(directory=str(PROJECT_ROOT / "public" / folder), html=True), name=folder)

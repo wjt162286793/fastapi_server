@@ -1,7 +1,8 @@
 import hashlib
+import os
+from contextlib import nullcontext
 import json
 import uuid
-from datetime import datetime
 from pathlib import Path
 
 import aiofiles
@@ -12,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.auth import request_data
 from app.config import settings
 from app.core.auth import AuthFailure, authenticate, auth_dependency
-from app.core.db import execute, fetch_one, get_db
+from app.core.db import atomic_write, execute, fetch_one, get_db
 
 
 router = APIRouter()
@@ -22,12 +23,16 @@ SAFE_ID_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456
 
 def safe_upload_id(value: str) -> str | None:
     value = (value or "").strip()
-    if not value or Path(value).name != value or any(c not in SAFE_ID_CHARS for c in value):
+    if not value or len(value) > 120 or Path(value).name != value or any(c not in SAFE_ID_CHARS for c in value):
         return None
     return value
 
 
 async def ensure_file_owner_schema(db: AsyncSession):
+    await execute(db, """CREATE TABLE IF NOT EXISTS file_table (
+        hash VARCHAR(64) PRIMARY KEY,tus_id VARCHAR(255),name VARCHAR(255),extension VARCHAR(40),
+        size BIGINT DEFAULT 0,time DATETIME,KEY idx_bigdata_file_tus (tus_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""")
     await execute(db, """CREATE TABLE IF NOT EXISTS bigdata_file_owners (
         owner_id VARCHAR(80) NOT NULL,file_hash VARCHAR(64) NOT NULL,tus_id VARCHAR(255) NOT NULL,
         created_at DATETIME,PRIMARY KEY(owner_id,file_hash),KEY idx_bigdata_file_owner_tus (tus_id)
@@ -39,12 +44,9 @@ async def ensure_file_owner_schema(db: AsyncSession):
 
 
 async def claim_upload_id(db: AsyncSession, upload_id: str, owner_id: str):
-    row = await fetch_one(db, "SELECT owner_id FROM bigdata_upload_owners WHERE upload_id = ?", [upload_id])
-    if row and str(row["owner_id"]) != owner_id:
-        return False
-    if not row:
-        await execute(db, "INSERT INTO bigdata_upload_owners (upload_id,owner_id,created_at) VALUES (?,?,NOW())", [upload_id, owner_id])
-    return True
+    await execute(db, "INSERT IGNORE INTO bigdata_upload_owners (upload_id,owner_id,created_at) VALUES (?,?,NOW())", [upload_id, owner_id])
+    row = await fetch_one(db, "SELECT owner_id,result_hash FROM bigdata_upload_owners WHERE upload_id = ? FOR UPDATE", [upload_id])
+    return bool(row and str(row["owner_id"]) == owner_id and not row.get("result_hash"))
 
 
 async def bind_file_owner(db: AsyncSession, owner_id: str, file_hash: str, tus_id: str):
@@ -87,7 +89,12 @@ async def authorize_tusd_upload(request: Request, db: AsyncSession = Depends(get
             None,
         )
     try:
-        await authenticate(authorization, db, "bigdata")
+        user = await authenticate(authorization, db, "bigdata")
+        if hook_payload.get("Type") == "pre-create" and user:
+            upload_id = uuid.uuid4().hex
+            if not await claim_upload_id(db, upload_id, str(user[0]["id"])):
+                return JSONResponse(content={"RejectUpload": True})
+            return JSONResponse(content={"ChangeFileInfo": {"ID": upload_id}})
         return JSONResponse(content={})
     except AuthFailure as exc:
         status_code = 403 if exc.code == 7006 else 401
@@ -124,7 +131,6 @@ async def upload_file(
     db: AsyncSession = Depends(get_db),
 ):
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
-    await ensure_file_owner_schema(db)
     upload_id = str(uuid.uuid4())
     destination = settings.upload_dir / upload_id
     digest = hashlib.sha256()
@@ -146,22 +152,23 @@ async def upload_file(
         if extension.lower() in {"undefined", "null"}:
             extension = ""
         extension = extension or Path(stored_name).suffix.lstrip(".") or Path(original_name).suffix.lstrip(".")
-        existing = await fetch_one(db, "SELECT hash,tus_id FROM file_table WHERE hash = ? LIMIT 1", [file_hash])
-        if existing and existing.get("tus_id") and existing["tus_id"] != upload_id:
-            destination.unlink(missing_ok=True)
-            await bind_file_owner(db, str(auth[0]["id"]), file_hash, str(existing["tus_id"]))
-            return {
-                "code": 200, "msg": "success",
-                "data": {"existed": True, "hash": file_hash, "tus_id": existing["tus_id"]},
-            }
-        await execute(
-            db,
-            """INSERT INTO file_table (hash,tus_id,name,extension,size,time) VALUES (?,?,?,?,?,NOW())
-               ON DUPLICATE KEY UPDATE tus_id=VALUES(tus_id),name=VALUES(name),
-               extension=VALUES(extension),size=VALUES(size),time=VALUES(time)""",
-            [file_hash, upload_id, stored_name, extension, size],
-        )
-        await bind_file_owner(db, str(auth[0]["id"]), file_hash, upload_id)
+        async with atomic_write(db):
+            existing = await fetch_one(db, "SELECT hash,tus_id FROM file_table WHERE hash = ? LIMIT 1 FOR UPDATE", [file_hash])
+            if existing and existing.get("tus_id") and (settings.upload_dir / existing["tus_id"]).is_file():
+                destination.unlink(missing_ok=True)
+                await bind_file_owner(db, str(auth[0]["id"]), file_hash, str(existing["tus_id"]))
+                return {
+                    "code": 200, "msg": "success",
+                    "data": {"existed": True, "hash": file_hash, "tus_id": existing["tus_id"]},
+                }
+            await execute(
+                db,
+                """INSERT INTO file_table (hash,tus_id,name,extension,size,time) VALUES (?,?,?,?,?,NOW())
+                   ON DUPLICATE KEY UPDATE tus_id=VALUES(tus_id),name=VALUES(name),
+                   extension=VALUES(extension),size=VALUES(size),time=VALUES(time)""",
+                [file_hash, upload_id, stored_name, extension, size],
+            )
+            await bind_file_owner(db, str(auth[0]["id"]), file_hash, upload_id)
         return {
             "code": 200,
             "msg": "success",
@@ -195,37 +202,59 @@ async def upload_chunk(
     if total_chunks < 1 or chunk_index < 0 or chunk_index >= total_chunks:
         return JSONResponse(status_code=400, content={"code": 7001, "msg": "invalid chunk index"})
 
-    await ensure_file_owner_schema(db)
+    root = settings.upload_dir
+    if total_chunks > 10000:
+        return upload_error(422, "分片过多")
     if not await claim_upload_id(db, safe_id, str(auth[0]["id"])):
-        return JSONResponse(status_code=403, content={"code": 7006, "msg": "upload belongs to another user"})
-    settings.upload_dir.mkdir(parents=True, exist_ok=True)
-    await ensure_file_owner_schema(db)
-    upload_owner = await fetch_one(db, "SELECT owner_id FROM bigdata_upload_owners WHERE upload_id = ?", [safe_id])
-    if not upload_owner or str(upload_owner["owner_id"]) != str(auth[0]["id"]):
-        return JSONResponse(status_code=403, content={"code": 7006, "msg": "upload session not found"})
-    part_path = settings.upload_dir / f"{safe_id}.part"
-
-    # Reject if the accumulated file already exceeds the max size.
-    if part_path.is_file() and part_path.stat().st_size > MAX_SIZE:
-        return JSONResponse(status_code=413, content={"code": 413, "msg": "file too large"})
-
-    data = await chunk.read()
+        return upload_error(403, "上传会话不属于当前用户")
+    if (root / safe_id).exists():
+        return upload_error(409, "文件已完成")
+    parts = root / f"{safe_id}.chunks"
+    parts.mkdir(parents=True, exist_ok=True)
+    manifest = parts / "manifest.json"
+    meta = {"count": total_chunks, "name": filename}
+    if manifest.exists():
+        if json.loads(manifest.read_text(encoding="utf-8")) != meta:
+            return upload_error(409, "分片与原上传不匹配")
+    else:
+        manifest.write_text(json.dumps(meta), encoding="utf-8")
+    target = parts / f"{chunk_index}.part"
+    temporary = parts / f"{uuid.uuid4().hex}.tmp"
+    size = 0
+    digest = hashlib.sha256()
     try:
-        async with aiofiles.open(part_path, "ab") as output:
-            await output.write(data)
-    except OSError:
-        return JSONResponse(status_code=500, content={"code": 500, "msg": "write chunk failed"})
+        async with aiofiles.open(temporary, "xb") as output:
+            while data := await chunk.read(1024 * 1024):
+                size += len(data)
+                if size > min(MAX_SIZE, 8 * 1024 * 1024):
+                    return upload_error(413, "单片大小超过限制")
+                digest.update(data)
+                await output.write(data)
+        if size == 0:
+            return upload_error(422, "空分片")
+        if target.exists():
+            if await disk_hash(target) != digest.hexdigest():
+                return upload_error(409, "相同片号的内容不一致")
+        elif sum(item.stat().st_size for item in parts.glob("*.part")) + size > MAX_SIZE:
+            return upload_error(413, "文件大小超过限制")
+        else:
+            temporary.replace(target)
     finally:
+        temporary.unlink(missing_ok=True)
         await chunk.close()
-
-    if part_path.is_file() and part_path.stat().st_size > MAX_SIZE:
-        try:
-            part_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        return JSONResponse(status_code=413, content={"code": 413, "msg": "file too large"})
-
     return {"code": 200, "msg": "success", "data": {"upload_id": safe_id, "chunk_index": chunk_index}}
+
+
+def upload_error(code: int, message: str):
+    return JSONResponse(status_code=code, content={"code": code, "msg": message})
+
+
+async def disk_hash(path: Path):
+    digest = hashlib.sha256()
+    async with aiofiles.open(path, "rb") as src:
+        while block := await src.read(1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 @router.post("/complete-upload")
@@ -234,108 +263,70 @@ async def complete_upload(
     auth=Depends(auth_dependency("bigdata")),
     db: AsyncSession = Depends(get_db),
 ):
-    """Finalize a chunked upload: compute hash, store metadata, register in DB, dedupe."""
     body = await request_data(request)
-    safe_id = safe_upload_id(str(body.get("upload_id") or ""))
-    if not safe_id:
-        return JSONResponse(status_code=400, content={"code": 7001, "msg": "invalid upload_id"})
-
-    part_path = settings.upload_dir / f"{safe_id}.part"
-    final_path = settings.upload_dir / safe_id
-    meta_path = settings.upload_dir / f"{safe_id}.json"
-
-    if not part_path.is_file():
-        # Already finalized or never started.
-        if final_path.is_file():
-            row = await fetch_one(db, """SELECT f.* FROM file_table f
-                INNER JOIN bigdata_file_owners o ON o.file_hash=f.hash
-                WHERE f.tus_id = ? AND o.owner_id = ? LIMIT 1""", [safe_id, auth[0]["id"]])
-            if row:
-                return {"code": 200, "msg": "success", "data": {**row, "duplicate": False}}
-        return JSONResponse(status_code=404, content={"code": 404, "msg": "upload not found"})
-
-    size = part_path.stat().st_size
-    if size <= 0 or size > MAX_SIZE:
-        try:
-            part_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        return JSONResponse(status_code=413 if size > MAX_SIZE else 400, content={"code": 413 if size > MAX_SIZE else 7001, "msg": "invalid file size"})
-
+    uid = safe_upload_id(str(body.get("upload_id") or ""))
+    size = body.get("total_size")
+    if not uid or type(size) is not int or not 0 < size <= MAX_SIZE:
+        return upload_error(422, "上传编号或文件大小无效")
+    owner = str(auth[0]["id"])
+    root = settings.upload_dir
+    parts, final = root / f"{uid}.chunks", root / uid
+    manifest = parts / "manifest.json"
+    session = await fetch_one(db, "SELECT owner_id,result_hash FROM bigdata_upload_owners WHERE upload_id=? FOR UPDATE", [uid])
+    if not session or str(session["owner_id"]) != owner:
+        return upload_error(403, "上传会话无效")
+    if session.get("result_hash") or not manifest.is_file() or final.exists():
+        saved = await fetch_one(db, """SELECT f.* FROM file_table f JOIN bigdata_file_owners o ON f.hash=o.file_hash
+            WHERE f.hash=? AND o.owner_id=?""", [session.get("result_hash"), owner])
+        if saved and (root / saved["tus_id"]).is_file() and saved["size"] == size:
+            return {"code": 200, "data": {**saved, "duplicate": True}}
+        return upload_error(409, "请重新选择文件上传")
+    meta = json.loads(manifest.read_text(encoding="utf-8"))
+    chunks = [parts / f"{i}.part" for i in range(meta["count"])]
+    if not all(x.is_file() for x in chunks) or sum(x.stat().st_size for x in chunks) != size:
+        return upload_error(409, "文件大小不匹配或分片不完整")
+    name = Path(str(meta["name"] or body.get("filename") or uid)).name
+    extension = Path(name).suffix.lstrip(".")
+    temporary = parts / "merged.tmp"
     digest = hashlib.sha256()
+    created = False
     try:
-        async with aiofiles.open(part_path, "rb") as src:
-            while data := await src.read(1024 * 1024):
-                digest.update(data)
-    except OSError:
-        return JSONResponse(status_code=500, content={"code": 500, "msg": "hash failed"})
-
-    file_hash = digest.hexdigest()
-    original_name = str(body.get("filename") or body.get("name") or safe_id).strip()
-    stored_name = Path(original_name).name or safe_id
-    extension = str(body.get("extension") or "").strip()
-    if extension.lower() in {"undefined", "null"}:
-        extension = ""
-    extension = extension or Path(stored_name).suffix.lstrip(".")
-
-    # Deduplicate by content hash.
-    existing = await fetch_one(db, "SELECT * FROM file_table WHERE hash = ? LIMIT 1", [file_hash])
-    if existing and str(existing.get("tus_id") or "") != safe_id:
-        existing_tus_id = str(existing.get("tus_id") or "")
-        existing_path = settings.upload_dir / existing_tus_id if existing_tus_id else None
-        if existing_path and existing_path.is_file():
-            try:
-                part_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            await bind_file_owner(db, str(auth[0]["id"]), file_hash, existing_tus_id)
-            await execute(db, "DELETE FROM bigdata_upload_owners WHERE upload_id = ?", [safe_id])
-            return {"code": 200, "msg": "success", "data": {**existing, "duplicate": True}}
-
-    # Move part file to final location and write a small metadata sidecar.
-    try:
-        if final_path.exists():
-            final_path.unlink(missing_ok=True)
-        part_path.rename(final_path)
-        meta_path.write_text(
-            json.dumps({"name": stored_name, "size": size, "extension": extension}, ensure_ascii=False),
-            encoding="utf-8",
-        )
-    except OSError:
-        try:
-            part_path.unlink(missing_ok=True)
-            final_path.unlink(missing_ok=True)
-            meta_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        return JSONResponse(status_code=500, content={"code": 500, "msg": "finalize failed"})
-
-    created_at = datetime.fromtimestamp(final_path.stat().st_mtime)
-    try:
-        await execute(
-            db,
-            """INSERT INTO file_table (hash,tus_id,name,extension,size,time) VALUES (?,?,?,?,?,?)
-               ON DUPLICATE KEY UPDATE tus_id=VALUES(tus_id),name=VALUES(name),
-               extension=VALUES(extension),size=VALUES(size),time=VALUES(time)""",
-            [file_hash, safe_id, stored_name, extension, size, created_at],
-        )
-        await bind_file_owner(db, str(auth[0]["id"]), file_hash, safe_id)
-        await execute(db, "DELETE FROM bigdata_upload_owners WHERE upload_id = ?", [safe_id])
-    except Exception:
-        await db.rollback()
-        try:
-            final_path.unlink(missing_ok=True)
-            meta_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        return JSONResponse(status_code=500, content={"code": 500, "msg": "db error"})
-
-    saved = await fetch_one(db, "SELECT * FROM file_table WHERE hash = ? LIMIT 1", [file_hash])
-    return {"code": 200, "msg": "success", "data": {**(saved or {}), "duplicate": False}}
+        async with aiofiles.open(temporary, "wb") as output:
+            for path in chunks:
+                async with aiofiles.open(path, "rb") as src:
+                    while data := await src.read(1024 * 1024):
+                        digest.update(data)
+                        await output.write(data)
+        file_hash = digest.hexdigest()
+        async with atomic_write(db) if db is not None else nullcontext():
+            existing = await fetch_one(db, "SELECT * FROM file_table WHERE hash=? FOR UPDATE", [file_hash])
+            duplicate = bool(existing and (root / existing["tus_id"]).is_file())
+            if duplicate:
+                record = existing
+            else:
+                os.link(temporary, final)
+                created = True
+                record = dict(hash=file_hash, tus_id=uid, name=name, extension=extension, size=size)
+                await execute(db, """INSERT INTO file_table (hash,tus_id,name,extension,size,time)
+                    VALUES (?,?,?,?,?,NOW()) ON DUPLICATE KEY UPDATE tus_id=VALUES(tus_id),
+                    name=VALUES(name),extension=VALUES(extension),size=VALUES(size),time=VALUES(time)""",
+                    [file_hash, uid, name, extension, size])
+            await bind_file_owner(db, owner, file_hash, record["tus_id"])
+            await execute(db, "UPDATE bigdata_upload_owners SET result_hash=? WHERE upload_id=? AND owner_id=?",
+                          [file_hash, uid, owner])
+    except BaseException:
+        if created:
+            final.unlink(missing_ok=True)
+        raise
+    finally:
+        temporary.unlink(missing_ok=True)
+    for path in [*chunks, manifest]:
+        path.unlink(missing_ok=True)
+    parts.rmdir()
+    return {"code": 200, "msg": "success", "data": {**record, "duplicate": duplicate}}
 
 
 async def uploaded_file_response(tus_id: str, owner_id: str, db: AsyncSession):
-    await ensure_file_owner_schema(db)
     safe_id = safe_upload_id(tus_id)
     if not safe_id:
         return JSONResponse(status_code=404, content={"code": 404, "msg": "file not found"})
@@ -354,7 +345,6 @@ async def download_uploaded_file(
     auth=Depends(auth_dependency("bigdata")),
     db: AsyncSession = Depends(get_db),
 ):
-    await ensure_file_owner_schema(db)
     return await uploaded_file_response(tus_id, str(auth[0]["id"]), db)
 
 

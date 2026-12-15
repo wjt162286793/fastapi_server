@@ -21,6 +21,7 @@ Copy-Item .env.example .env
 修改 `.env` 中的 `DATABASE_URL`、`AUTH_TOKEN_SECRET` 和 `JWT_SECRET_KEY`，按需配置 AI 服务，然后启动。`JWT_SECRET_KEY` 必须是至少 32 字节的独立随机值，不能与兼容旧 token 的 `AUTH_TOKEN_SECRET` 共用：
 
 ```powershell
+python -m app.migrate
 python -m app
 ```
 
@@ -28,7 +29,7 @@ python -m app
 
 ## 数据库
 
-`wjt_sql_v1.sql` 是原项目的完整 MySQL dump，含有 `DROP TABLE`，导入前请确认目标数据库及数据备份。也可以按原项目流程初始化现有数据库。`init_exchange.sql` 只用于初始化交易模块的演示表。
+请先创建 utf8mb4 空数据库并配置 DATABASE_URL。首次启动或升级前执行 python -m app.migrate。迁移会创建认证、交易、文件与业务表，并处理旧库字段和索引，版本记录保存在 integration_migrations 中。重复执行会跳过已应用版本。升级已有数据库前请先备份。无需导入历史全库导出或单独运行 init_exchange.sql。
 
 连接字符串格式：
 
@@ -44,7 +45,7 @@ mysql+aiomysql://用户名:密码@主机:3306/intergration?charset=utf8mb4
 - `/auth/*`、`/portal/*`、`/devops/*`：登录与用户信息
 - `/exchange/*`：认证、订单、行情、K 线
 - `/bigdata/*`：图表、资产、字典、工作台、流程/组织图、文件记录
-- `/fileMode/*`：普通 multipart 文件上传与健康检查；Tus 分片上传由官方 tusd 服务处理
+- `/fileMode/*`：原生上传、分片、完成、下载和健康检查。独立 Tus 协议服务为可选项
 - `POST /aisys/`：受统一认证保护的 SSE 大模型响应
 - `POST /assistant/chat`：本地 Markdown 检索、会话记忆和可选模型工具调用
 - `WS /pay`：支付订单状态轮询
@@ -60,87 +61,17 @@ DevOps 模块使用进程内存和静态 seed 数据，服务重启后写入恢�
 
 配置项见 `.env.example`。部署环境应使用两个互不相同的随机 `AUTH_TOKEN_SECRET` 与 `JWT_SECRET_KEY`、正确的 MySQL 凭据和明确的 `CORS_ORIGINS`；不要把 `.env` 加入版本控制。AI 接口通过 `AI_BASE_URL`、`AI_API_KEY`、`AI_MODEL` 配置。上传内容保存在 `public/uploadFile`，该目录已加入忽略列表。
 
-## 大文件上传（tusd）
+## 原生上传与可选 Tus 服务
 
-大文件上传使用官方 `tusd` v2.10.4，不再由 FastAPI 自行实现 Tus 协议。FastAPI 继续负责登录鉴权、文件哈希计算、数据库登记和下载/删除；tusd 负责断点续传，并与 FastAPI 共用 `UPLOAD_DIR`。上传文件和 tusd 的 `.info` 元数据都保存在该目录中。
+当前 Bigdata 使用原生分片，每片 5 MiB，开发代理把 /fileMode/ 和去掉 /bigdata-sub-api 前缀后的请求转到 FastAPI 8051。保留 Authorization 请求头，代理单个请求的大小限制应高于分片加 multipart 开销。禁止直接静态暴露存储目录。
 
-本地 Windows 在 FastAPI 启动后，另开终端运行：
+同一会话按索引写片，重复上传相同字节会确认成功，片号冲突或缺片拒绝完成。完成时需传 upload_id 和 total_size。旧版未完成的 .part 文件请重新选择后上传。原有已登记的完整文件仍使用原路径下载。
 
-```powershell
-.\scripts\run_tusd.ps1
-```
+可选 tusd 服务通过 scripts/run_tusd.ps1 或 scripts/run_tusd.sh 启动。若接入 Tus 客户端，单独将 /tus/ 映射至 8052 并使 TUSD_BASE_PATH 与其一致，存储目录与 FastAPI 保持一致。保留 pre-create 鉴权和服务器分配的上传编号，在网关对每次请求校验登录和上传归属。不要将上述原生分片路由转到 8052。
 
-Linux 服务器运行：
+## 兼容性
 
-```bash
-bash scripts/run_tusd.sh
-```
-
-脚本首次运行会从 tusd 官方 GitHub Release 下载对应平台的预编译程序，并校验固定的 SHA-256；程序放在被 Git 忽略的 `tools/tusd/` 目录。无需安装 Go 或 Docker。服务默认监听 `8052`，Tus endpoint 为 `/fileMode/`，最大文件大小沿用 `UPLOAD_MAX_SIZE_MB`，默认 1 GiB。请确认 `.env` 中的 `TUSD_UPLOAD_DIR` 与 `UPLOAD_DIR` 指向同一目录。
-
-创建上传时 tusd 会调用 FastAPI 的 `/fileMode/internal/pre-create` Hook，验证现有 Authorization token 及 `bigdata` 权限；传输过程的 Hook 也会检查 token。线上 Nginx 还应使用 FastAPI 的 `/fileMode/internal/auth-check` 对每个 Tus 请求做 `auth_request`，确保 HEAD/PATCH 等请求在到达 tusd 前也经过鉴权。Uppy 仍使用 Tus 协议，但独立应用和主应用子应用走不同入口：
-
-- 独立应用使用同源 `/fileMode/`；开发服务器会将其代理到本地 tusd。
-- 主应用内的 bigdata 子应用使用 `/bigdata-sub-api/fileMode/`；Vite 开发代理会将它转发到 tusd。
-- 线上应在当前前端域名的 HTTPS 反向代理中分别转发 `/fileMode/` 和 `/bigdata-sub-api/fileMode/` 到 `127.0.0.1:8052/fileMode/`。不要让 HTTPS 页面直接请求 HTTP tusd 端口，否则浏览器会拦截混合内容。
-
-线上反向代理需关闭请求缓冲并延长超时，避免代理先缓存整个文件、破坏分片传输。Nginx 示例（将对应 `location` 合并到现有站点配置）：
-
-```nginx
-location /fileMode/ {
-    if ($http_access_control_request_method != "") {
-        add_header Access-Control-Allow-Origin *;
-        add_header Access-Control-Allow-Methods "POST, PATCH, HEAD, OPTIONS";
-        add_header Access-Control-Allow-Headers "Authorization, Tus-Resumable, Upload-Length, Upload-Metadata, Upload-Offset, Content-Type, Upload-Checksum, Upload-Defer-Length, Upload-Concat";
-        add_header Access-Control-Max-Age 86400;
-        return 204;
-    }
-    auth_request /_tusd_auth;
-    proxy_pass http://127.0.0.1:8052/fileMode/;
-    proxy_http_version 1.1;
-    proxy_request_buffering off;
-    proxy_buffering off;
-    client_max_body_size 0;
-    proxy_read_timeout 3600s;
-    proxy_send_timeout 3600s;
-    proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-Host $host;
-    proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-}
-
-location /bigdata-sub-api/fileMode/ {
-    if ($http_access_control_request_method != "") {
-        add_header Access-Control-Allow-Origin *;
-        add_header Access-Control-Allow-Methods "POST, PATCH, HEAD, OPTIONS";
-        add_header Access-Control-Allow-Headers "Authorization, Tus-Resumable, Upload-Length, Upload-Metadata, Upload-Offset, Content-Type, Upload-Checksum, Upload-Defer-Length, Upload-Concat";
-        add_header Access-Control-Max-Age 86400;
-        return 204;
-    }
-    auth_request /_tusd_auth;
-    proxy_pass http://127.0.0.1:8052/fileMode/;
-    proxy_http_version 1.1;
-    proxy_request_buffering off;
-    proxy_buffering off;
-    client_max_body_size 0;
-    proxy_read_timeout 3600s;
-    proxy_send_timeout 3600s;
-    proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-Host $host;
-    proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-}
-
-location = /_tusd_auth {
-    internal;
-    proxy_pass http://127.0.0.1:8051/fileMode/internal/auth-check;
-    proxy_pass_request_body off;
-    proxy_set_header Content-Length "";
-    proxy_set_header Authorization $http_authorization;
-}
-```
-
-如果 tusd 位于反向代理之后，在 tusd 所用 `.env` 中设置 `TUSD_BEHIND_PROXY=true`，让 tusd 返回浏览器可访问的外部上传 URL。默认 tusd 只监听 `127.0.0.1:8052`；若反向代理在其他机器/容器，再按网络拓扑调整 `TUSD_HOST`，并通过防火墙限制访问。线上只开放 HTTPS 入口，不要直接暴露 tusd 端口。
+取消模拟订单使用 POST /exchange/pay/cancelOrder?id=订单编号。画布详情包含 revision，保存时携带原版本，复制时传 target_revision，冲突时返回业务码 409。资产批量导入使用 POST /bigdata/assets/import，提交 JSON 数组，每批最多 1000 条。业务输入错误与记录不存在分别使用 422 和 404，登录态失效仍使用 7001 和 7002。
 
 ## 测试
 

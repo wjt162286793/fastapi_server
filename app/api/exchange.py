@@ -2,6 +2,7 @@ import random
 import time
 import uuid
 from math import isfinite
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -12,6 +13,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.auth import request_data
 from app.core.auth import auth_dependency, build_user_info, login_by_password
 from app.core.db import execute, fetch_all, fetch_one, get_db
+
+
+UNIT = Decimal("0.00000001")
+
+
+def money(value):
+    try:
+        result = Decimal(str(value)).quantize(UNIT, rounding=ROUND_HALF_UP)
+        if not result.is_finite() or not 0 < result < 10**16:
+            raise ValueError
+        return result
+    except InvalidOperation as exc:
+        raise ValueError from exc
 
 
 router = APIRouter()
@@ -220,25 +234,23 @@ def _demo_merchants(side: str) -> list[dict[str, Any]]:
 async def ensure_klines(db: AsyncSession, symbol: str, interval: str, limit: int):
     await ensure_market_schema(db)
     step = intervals[interval]
-    counts = await fetch_one(
-        db, "SELECT COUNT(1) AS cnt FROM exchange_kline WHERE symbol = ? AND interval_key = ?", [symbol, interval]
-    )
-    if counts and int(counts["cnt"]) >= limit:
-        return
-    last = await fetch_one(
-        db,
-        "SELECT ts, `close` FROM exchange_kline WHERE symbol = ? AND interval_key = ? ORDER BY ts DESC LIMIT 1",
-        [symbol, interval],
-    )
     end_ts = int(time.time()) // step * step
-    if last:
-        start_ts = int(last["ts"]) + step
-        count = max(0, min(limit, (end_ts - int(last["ts"])) // step))
-        previous_close = float(last["close"])
-    else:
-        start_ts = end_ts - (limit - 1) * step
-        count = limit
-        previous_close = base_prices.get(symbol, 1000.0)
+    start_ts = end_ts - (limit - 1) * step
+    window = await fetch_one(db, """SELECT MIN(ts) AS first_ts, MAX(ts) AS ts, COUNT(*) AS cnt
+        FROM exchange_kline WHERE symbol=? AND interval_key=? AND ts BETWEEN ? AND ?""",
+        [symbol, interval, start_ts, end_ts])
+    if window and window["cnt"] == limit and window["ts"] == end_ts:
+        return
+    previous_close = base_prices.get(symbol, 1000.0)
+    if window and window.get("first_ts") == start_ts and window["ts"] < end_ts and (
+        window["cnt"] == (window["ts"] - start_ts) // step + 1
+    ):
+        last = await fetch_one(db, """SELECT `close` FROM exchange_kline
+            WHERE symbol=? AND interval_key=? AND ts=?""", [symbol, interval, window["ts"]])
+        if last:
+            previous_close = float(last["close"])
+            start_ts = window["ts"] + step
+    count = (end_ts - start_ts) // step + 1
     candles = []
     for index in range(count):
         open_price = previous_close
@@ -635,7 +647,7 @@ async def create_account_order(request: Request, auth=Depends(exchange_auth), db
     if side not in pay_types:
         return {"code": 7522, "msg": "委托方向无效"}
     try:
-        price, amount = float(body.get("price")), float(body.get("amount"))
+        price, amount = money(body.get("price")), money(body.get("amount"))
         if not isfinite(price) or not isfinite(amount) or price <= 0 or amount <= 0 or amount > 1_000_000:
             raise ValueError
     except (TypeError, ValueError):
@@ -644,7 +656,9 @@ async def create_account_order(request: Request, auth=Depends(exchange_auth), db
     account = auth[0]["account"]
     order_id = str(uuid.uuid4())
     reserve_asset = "USDT" if side == "buy" else symbol.removesuffix("USDT")
-    reserve_amount = price * amount if side == "buy" else amount
+    reserve_amount = (price * amount).quantize(UNIT, rounding=ROUND_HALF_UP) if side == "buy" else amount
+    if reserve_amount <= 0:
+        return {"code": 7523, "msg": "交易金额过小"}
     try:
         await ensure_demo_balances(db, account)
         balance = await fetch_one(
@@ -653,7 +667,7 @@ async def create_account_order(request: Request, auth=Depends(exchange_auth), db
                WHERE account = ? AND wallet = 'spot' AND asset = ? FOR UPDATE""",
             [account, reserve_asset],
         )
-        if not balance or float(balance["available"]) < reserve_amount:
+        if not balance or Decimal(str(balance["available"])) < reserve_amount:
             return {"code": 7524, "msg": f"{reserve_asset} 模拟可用余额不足"}
         await db.execute(
             text("""UPDATE exchange_demo_assets
@@ -693,7 +707,7 @@ async def cancel_account_order(order_id: str, auth=Depends(exchange_auth), db: A
         if order["status"] != "open":
             return {"code": 7527, "msg": "该委托已结束"}
         reserve_asset = "USDT" if order["side"] == "buy" else str(order["symbol"]).removesuffix("USDT")
-        reserve_amount = float(order["price"]) * float(order["amount"]) if order["side"] == "buy" else float(order["amount"])
+        reserve_amount = (money(order["price"]) * money(order["amount"])).quantize(UNIT, rounding=ROUND_HALF_UP) if order["side"] == "buy" else money(order["amount"])
         await db.execute(
             text("""UPDATE exchange_demo_assets
                     SET available = available + :amount, locked = locked - :amount
@@ -815,21 +829,20 @@ async def create_buy(request: Request, auth=Depends(exchange_auth), db: AsyncSes
         return JSONResponse(status_code=500, content={"code": 7501, "msg": "创建交易失败"})
 
 
-async def get_order(db: AsyncSession, order_id: str, account: str):
+async def get_order(db: AsyncSession, order_id: str, account: str, *, lock: bool = False):
     return await fetch_one(
         db,
-        "SELECT * FROM pay_table WHERE id = ? AND user_from = ? LIMIT 1",
+        "SELECT * FROM pay_table WHERE id = ? AND user_from = ? LIMIT 1" + (" FOR UPDATE" if lock else ""),
         [order_id, account],
     )
 
 
 async def settle_demo_payment(db: AsyncSession, order: dict[str, Any], account: str) -> str | None:
-    await ensure_demo_balances(db, account)
     outgoing_asset = str(order.get("to_type") or "").upper()
     incoming_asset = str(order.get("get_type") or "").upper()
     try:
-        outgoing_amount = float(order.get("to_value") or 0)
-        incoming_amount = float(order.get("get_value") or 0)
+        outgoing_amount = money(order.get("to_value"))
+        incoming_amount = money(order.get("get_value"))
     except (TypeError, ValueError):
         return "订单资产数量无效"
 
@@ -840,7 +853,7 @@ async def settle_demo_payment(db: AsyncSession, order: dict[str, Any], account: 
                WHERE account = ? AND wallet = 'funding' AND asset = ? FOR UPDATE""",
             [account, outgoing_asset],
         )
-        if not balance or float(balance["available"]) < outgoing_amount:
+        if not balance or Decimal(str(balance["available"])) < outgoing_amount:
             return f"资金账户 {outgoing_asset} 余额不足，请先划转演示资产"
         await db.execute(
             text("""UPDATE exchange_demo_assets SET available = available - :amount
@@ -889,7 +902,7 @@ async def place_order(request: Request, auth=Depends(exchange_auth), db: AsyncSe
         return {"code": 7106, "msg": "支付方式无效"}
     try:
         account = auth[0]["account"]
-        order = await get_order(db, str(order_id), account)
+        order = await get_order(db, str(order_id), account, lock=True)
         if not order:
             return {"code": 7105, "msg": "订单不存在"}
         if order["status"] in {"cancel", "success"}:
@@ -898,7 +911,7 @@ async def place_order(request: Request, auth=Depends(exchange_auth), db: AsyncSe
             return {"code": 7107, "msg": "该订单已下单，请勿重复提交"}
         await execute(
             db,
-            "UPDATE pay_table SET pay_from = ?, pay_with = ?, status = 'pending' WHERE id = ? AND user_from = ?",
+            "UPDATE pay_table SET pay_from = ?, pay_with = ?, status = 'pending' WHERE id = ? AND user_from = ? AND status='created'",
             [pay_from, body.get("pay_with") or "", order_id, account],
         )
         return {"code": 200, "msg": "success"}
@@ -907,15 +920,17 @@ async def place_order(request: Request, auth=Depends(exchange_auth), db: AsyncSe
         return JSONResponse(status_code=500, content={"code": 7503, "msg": "下单失败"})
 
 
-@protected.get("/pay/cancelOrder")
+@protected.post("/pay/cancelOrder")
 async def cancel_order(id: str | None = None, auth=Depends(exchange_auth), db: AsyncSession = Depends(get_db)):
     if not id:
         return {"code": 7104, "msg": "缺少订单ID"}
     try:
         account = auth[0]["account"]
-        order = await get_order(db, id, account)
+        order = await get_order(db, id, account, lock=True)
         if not order:
             return {"code": 7105, "msg": "订单不存在"}
+        if order["status"] == "cancel":
+            return {"code": 200, "msg": "success", "data": order}
         if order["status"] == "success":
             return {"code": 7108, "msg": "支付成功订单不可取消"}
         await execute(db, "UPDATE pay_table SET status = 'cancel', end_time = NOW() WHERE id = ? AND user_from = ?", [id, account])
@@ -974,7 +989,8 @@ async def pay_order(request: Request, auth=Depends(exchange_auth), db: AsyncSess
         return {"code": 7104, "msg": "缺少订单ID"}
     try:
         account = auth[0]["account"]
-        order = await get_order(db, str(order_id), account)
+        await ensure_demo_balances(db, account)
+        order = await get_order(db, str(order_id), account, lock=True)
         if not order:
             return {"code": 7105, "msg": "订单不存在"}
         if order["status"] == "cancel":
@@ -989,7 +1005,7 @@ async def pay_order(request: Request, auth=Depends(exchange_auth), db: AsyncSess
             return {"code": 7114, "msg": settlement_error}
         await execute(
             db,
-            "UPDATE pay_table SET end_time = NOW(), status = 'success' WHERE id = ? AND user_from = ?",
+            "UPDATE pay_table SET end_time = NOW(), status = 'success' WHERE id = ? AND user_from = ? AND status='pending'",
             [order_id, account],
         )
         return {"code": 200, "msg": "success"}

@@ -1,5 +1,4 @@
 import aiofiles
-import asyncio
 import copy
 import hashlib
 import json
@@ -9,31 +8,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel, Field, ConfigDict, ValidationError
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import request_data
 from app.config import settings
 from app.core.auth import auth_dependency
-from app.core.db import execute, fetch_all, fetch_one, get_db
+from app.core.db import atomic_write, execute, fetch_all, fetch_one, get_db
 
 
 bigdata_auth = auth_dependency("bigdata")
 router = APIRouter()
 NO_DATA = object()
-bigdata_schema_ready = False
-bigdata_schema_lock = asyncio.Lock()
-
-
-async def ensure_bigdata_schema(db: AsyncSession):
-    global bigdata_schema_ready
-    if bigdata_schema_ready:
-        return
-    async with bigdata_schema_lock:
-        if bigdata_schema_ready:
-            return
-        await initialize_bigdata_schema(db)
-        bigdata_schema_ready = True
 
 
 async def initialize_bigdata_schema(db: AsyncSession):
@@ -159,13 +146,24 @@ async def initialize_bigdata_schema(db: AsyncSession):
     await execute(db, "UPDATE crypto_assets SET owner_id='system' WHERE owner_id='0'")
     crypto_indexes = await fetch_all(db, "SHOW INDEX FROM crypto_assets")
     index_names = {str(item.get("Key_name")) for item in crypto_indexes}
-    if "uk_bigdata_crypto_symbol" in index_names:
-        await execute(db, "ALTER TABLE crypto_assets DROP INDEX uk_bigdata_crypto_symbol")
+
     if "uk_bigdata_crypto_owner_symbol" not in index_names:
         await execute(
             db,
             "ALTER TABLE crypto_assets ADD UNIQUE KEY uk_bigdata_crypto_owner_symbol (owner_id,symbol)",
         )
+    for legacy_name in ("uk_symbol", "uk_bigdata_crypto_symbol"):
+        keys = [x for x in crypto_indexes if x["Key_name"] == legacy_name]
+        if len(keys) == 1 and keys[0]["Column_name"] == "symbol" and not keys[0]["Non_unique"]:
+            await execute(db, f"ALTER TABLE crypto_assets DROP INDEX {legacy_name}")
+    for table in ("ai_property_table", "physical_assets", "crypto_assets"):
+        cols = await fetch_all(db, f"SHOW COLUMNS FROM {table}")
+        if any(c["Field"] == "id" and c["Type"] == "varchar(45)" for c in cols):
+            await execute(db, f"ALTER TABLE {table} MODIFY id VARCHAR(80) NOT NULL")
+    for table in ("flow_chart_table", "org_chart_table", "bigdata_models"):
+        cols = await fetch_all(db, f"SHOW COLUMNS FROM {table}")
+        if not any(c["Field"] == "revision" for c in cols):
+            await execute(db, f"ALTER TABLE {table} ADD COLUMN revision BIGINT NOT NULL DEFAULT 0")
     # Expand legacy columns so UUID accounts and current demo copy can be stored.
     for table in ("todo_table", "sys_msg_table", "flow_chart_table", "org_chart_table"):
         await execute(db, f"ALTER TABLE {table} MODIFY user_id VARCHAR(80) NOT NULL")
@@ -186,6 +184,8 @@ async def initialize_bigdata_schema(db: AsyncSession):
         existing_columns = await fetch_all(db, "SHOW COLUMNS FROM crypto_assets")
         if column not in {str(item.get("Field")) for item in existing_columns}:
             await execute(db, f"ALTER TABLE crypto_assets ADD COLUMN {column} {definition}")
+        elif column != "owner_id" and any(c["Field"] == column and c["Default"] is None for c in existing_columns):
+            await execute(db, f"ALTER TABLE crypto_assets ALTER COLUMN {column} SET DEFAULT 0")
     # The legacy dump declares this table as latin1, but the Bigdata catalog
     # stores Chinese demo names and must remain safe for future writes.
     await execute(db, "ALTER TABLE crypto_assets CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
@@ -355,8 +355,11 @@ async def prepare_bigdata_request(
     auth=Depends(bigdata_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    await ensure_bigdata_schema(db)
-    await seed_bigdata_user(db, str(auth[0]["id"]))
+    user_id = str(auth[0]["id"])
+    if not await fetch_one(db, "SELECT user_id FROM bigdata_user_init WHERE user_id=?", [user_id]):
+        async with atomic_write(db):
+            if await execute(db, "INSERT IGNORE INTO bigdata_user_init (user_id) VALUES (?)", [user_id]):
+                await seed_bigdata_user(db, user_id)
     return auth
 
 
@@ -453,7 +456,8 @@ async def list_assets(
 @router.post("/assets/initialize-defaults")
 async def initialize_default_assets(auth=Depends(bigdata_auth), db: AsyncSession = Depends(get_db)):
     try:
-        copied = await initialize_user_default_assets(db, str(auth[0]["id"]))
+        async with atomic_write(db):
+            copied = await initialize_user_default_assets(db, str(auth[0]["id"]))
         return ok({"copied": copied})
     except Exception:
         await db.rollback()
@@ -487,36 +491,58 @@ async def asset_catalog(
         return err(500, "db error")
 
 
-@router.post("/assets")
-async def create_catalog_asset(
-    request: Request,
-    auth=Depends(bigdata_auth),
-    db: AsyncSession = Depends(get_db),
-):
-    body = await request_data(request)
-    name = str(body.get("name") or "").strip()
-    if not name:
-        return err(7001, "name required")
+class CatalogAsset(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, allow_inf_nan=False)
+
+    name: str = Field(min_length=1, max_length=255)
+    price: float = Field(default=0, ge=0)
+    level: int = Field(default=3, ge=1, le=3)
+    source: str = Field(default="", max_length=255)
+    tags: list[str] = Field(default_factory=list, max_length=100)
+    type: str = Field(default="数据资产", max_length=80)
+    category: str = Field(default="", max_length=120)
+    status: str = Field(default="应用中", max_length=50)
+    liable_name: str = Field(default="", max_length=120)
+    description: str = Field(default="", max_length=10000)
+
+
+async def insert_asset(db, owner, asset, row_id, *, skip_existing=False):
     now = now_text()
-    row = {
-        "id": str(uuid.uuid4()), "owner_id": auth[0]["id"], "name": name, "price": float(body.get("price") or 0),
-        "source": str(body.get("source") or ""), "tags": json_value(body.get("tags") or []),
-        "type": str(body.get("type") or "数据资产"), "category": str(body.get("category") or ""),
-        "level": int(body.get("level") or 3), "status": str(body.get("status") or "应用中"),
-        "liable_name": str(body.get("liable_name") or ""), "description": str(body.get("description") or ""),
-        "create_time": now, "update_time": now, "is_demo": 0,
-    }
-    try:
-        await execute(db, """INSERT INTO bigdata_assets
-            (id,owner_id,name,price,source,tags,type,category,level,status,liable_name,description,create_time,update_time,is_demo)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", list(row.values()))
-        row["tags"] = parse_json(row["tags"])
-        row["demo"] = False
-        row.pop("is_demo")
-        return ok(row)
-    except Exception:
-        await db.rollback()
-        return err(500, "db error")
+    values = asset.model_dump()
+    values.update(id=row_id, owner_id=owner, create_time=now, update_time=now, is_demo=0)
+    columns = tuple(values)
+    params = [json_value(val) if key == "tags" else val for key, val in values.items()]
+    sql = f"INSERT INTO bigdata_assets ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})"
+    if skip_existing:
+        sql += " ON DUPLICATE KEY UPDATE id=id"
+    await execute(db, sql, params)
+    values.pop("owner_id")
+    values.pop("is_demo")
+    return {**values, "demo": False}
+
+
+@router.post("/assets")
+async def create_catalog_asset(asset: CatalogAsset, auth=Depends(bigdata_auth), db: AsyncSession = Depends(get_db)):
+    return ok(await insert_asset(db, auth[0]["id"], asset, str(uuid.uuid4())))
+
+
+@router.post("/assets/import")
+async def import_assets(records: list[dict[str, Any]], auth=Depends(bigdata_auth), db: AsyncSession = Depends(get_db)):
+    if not 1 <= len(records) <= 1000:
+        return err(422, "每次请导入 1 到 1000 行")
+    assets = []
+    for n, record in enumerate(records, 1):
+        try:
+            assets.append(CatalogAsset.model_validate(record))
+        except ValidationError as exc:
+            return err(422, f"第 {n} 条记录的 {exc.errors()[0]['loc'][0]} 无效，请检查后重试")
+    owner = str(auth[0]["id"])
+    batch = hashlib.sha256(json_value([a.model_dump() for a in assets]).encode()).hexdigest()
+    async with atomic_write(db):
+        for i, asset in enumerate(assets):
+            row_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{owner}/{batch}/{i}"))
+            await insert_asset(db, owner, asset, row_id, skip_existing=True)
+    return ok({"processed": len(assets)})
 
 
 @router.put("/assets/{asset_id}")
@@ -527,10 +553,14 @@ async def update_catalog_asset(
     db: AsyncSession = Depends(get_db),
 ):
     body = await request_data(request)
-    allowed = ("name", "price", "source", "tags", "type", "category", "level", "status", "liable_name", "description")
+    allowed = tuple(CatalogAsset.model_fields)
+    try:
+        body = CatalogAsset.model_validate({"name": "partial", **body}).model_dump(include=set(body))
+    except ValidationError:
+        return err(422, "资产字段格式错误")
     updates = [(key, json_value(body[key]) if key == "tags" else body[key]) for key in allowed if key in body]
     if not updates:
-        return err(7001, "no fields to update")
+        return err(422, "no fields to update")
     updates.append(("update_time", now_text()))
     try:
         await execute(
@@ -542,7 +572,7 @@ async def update_catalog_asset(
             liable_name,description,create_time,update_time,is_demo FROM bigdata_assets WHERE id = ? AND owner_id = ?""",
             [asset_id, auth[0]["id"]])
         if not row:
-            return err(7002, "asset not found")
+            return err(404, "asset not found")
         row["tags"] = parse_json(row.get("tags")) or []
         row["demo"] = bool(row.pop("is_demo", 0))
         return ok(row)
@@ -559,7 +589,7 @@ async def delete_catalog_asset(
 ):
     try:
         removed = await execute(db, "DELETE FROM bigdata_assets WHERE id = ? AND owner_id = ?", [asset_id, auth[0]["id"]])
-        return ok({"removed": removed}) if removed else err(7002, "asset not found")
+        return ok({"removed": removed}) if removed else err(404, "asset not found")
     except Exception:
         await db.rollback()
         return err(500, "db error")
@@ -617,11 +647,11 @@ async def update_alert_status(alert_id: str, request: Request, auth=Depends(bigd
     body = await request_data(request)
     status = str(body.get("status") or "")
     if status not in {"待确认", "处理中", "已关闭"}:
-        return err(7001, "invalid status")
+        return err(422, "invalid status")
     try:
         affected = await execute(db, "UPDATE bigdata_alerts SET status=?,updated_at=? WHERE id=? AND user_id=?", [status, now_text(), alert_id, auth[0]["id"]])
         row = await fetch_one(db, "SELECT id,title,detail,level,source,status,created_at AS time FROM bigdata_alerts WHERE id=? AND user_id=?", [alert_id, auth[0]["id"]])
-        return ok(row) if row else err(7002, "alert not found")
+        return ok(row) if row else err(404, "alert not found")
     except Exception:
         await db.rollback()
         return err(500, "db error")
@@ -734,7 +764,7 @@ async def create_ai_property(
 ):
     body = await request_data(request)
     if not body.get("id"):
-        return err(7001, "id required")
+        return err(422, "id required")
     now = now_text()
     values = [
         body.get("id"), auth[0]["id"], body.get("cname") or "", body.get("ename") or "", body.get("type") or "",
@@ -760,7 +790,7 @@ async def update_ai_property(
 ):
     body = await request_data(request)
     if not body.get("id"):
-        return err(7001, "id required")
+        return err(422, "id required")
     values = [
         body.get("cname") or "", body.get("ename") or "", body.get("type") or "", int(body.get("level") or 3),
         body.get("tags") or "", body.get("department_ename") or "", now_text(), body.get("remark") or "",
@@ -771,7 +801,7 @@ async def update_ai_property(
         affected = await execute(db, """UPDATE ai_property_table SET cname=?,ename=?,type=?,level=?,tags=?,department_ename=?,
             update_time=?,remark=?,status=?,input_price=?,output_price=?,context_length=? WHERE id=? AND owner_id=?""",
             values + [auth[0]["id"]])
-        return ok() if affected else err(7002, "not found")
+        return ok() if affected else err(404, "not found")
     except Exception:
         await db.rollback()
         return err(500, "db error")
@@ -785,10 +815,10 @@ async def delete_ai_property(
 ):
     body = await request_data(request)
     if not body.get("id"):
-        return err(7001, "id required")
+        return err(422, "id required")
     try:
         affected = await execute(db, "DELETE FROM ai_property_table WHERE id = ? AND owner_id = ?", [body["id"], auth[0]["id"]])
-        return ok() if affected else err(7002, "not found")
+        return ok() if affected else err(404, "not found")
     except Exception:
         await db.rollback()
         return err(500, "db error")
@@ -820,7 +850,7 @@ async def create_physical_asset(
 ):
     body = await request_data(request)
     if not body.get("id"):
-        return err(7001, "id required")
+        return err(422, "id required")
     now = now_text()
     values = [
         body["id"], auth[0]["id"], body.get("name") or "", body.get("category") or "", body.get("brand") or "", body.get("model") or "",
@@ -845,7 +875,7 @@ async def update_physical_asset(
 ):
     body = await request_data(request)
     if not body.get("id"):
-        return err(7001, "id required")
+        return err(422, "id required")
     values = [
         body.get("name") or "", body.get("category") or "", body.get("brand") or "", body.get("model") or "",
         body.get("serial_number") or "", body.get("remark") or "", body.get("img") or "", body.get("purchase_date") or None,
@@ -855,7 +885,7 @@ async def update_physical_asset(
         affected = await execute(db, """UPDATE physical_assets SET name=?,category=?,brand=?,model=?,serial_number=?,remark=?,
             img=?,purchase_date=?,purchase_price=?,updated_at=? WHERE id=? AND owner_id=?""",
             values + [auth[0]["id"]])
-        return ok() if affected else err(7002, "not found")
+        return ok() if affected else err(404, "not found")
     except Exception:
         await db.rollback()
         return err(500, "db error")
@@ -869,10 +899,10 @@ async def delete_physical_asset(
 ):
     body = await request_data(request)
     if not body.get("id"):
-        return err(7001, "id required")
+        return err(422, "id required")
     try:
         affected = await execute(db, "DELETE FROM physical_assets WHERE id = ? AND owner_id = ?", [body["id"], auth[0]["id"]])
-        return ok() if affected else err(7002, "not found")
+        return ok() if affected else err(404, "not found")
     except Exception:
         await db.rollback()
         return err(500, "db error")
@@ -911,7 +941,7 @@ async def create_virtual(
 ):
     body = await request_data(request)
     if not body.get("id"):
-        return err(7001, "id required")
+        return err(422, "id required")
     now = now_text()
     values = [
         body["id"], auth[0]["id"], body.get("symbol") or "", body.get("name") or "", body.get("chain") or "", body.get("type") or "coin",
@@ -936,7 +966,7 @@ async def update_virtual(
 ):
     body = await request_data(request)
     if not body.get("id"):
-        return err(7001, "id required")
+        return err(422, "id required")
     values = [
         body.get("symbol") or "", body.get("name") or "", body.get("chain") or "", body.get("type") or "coin",
         body.get("contract_address") or "", int(body.get("decimals") or 0), float(body.get("current_price") or 0),
@@ -946,7 +976,7 @@ async def update_virtual(
         affected = await execute(db, """UPDATE crypto_assets SET symbol=?,name=?,chain=?,type=?,contract_address=?,decimals=?,
             current_price=?,price_change_24h=?,status=?,updated_at=? WHERE id=? AND owner_id=?""",
             values + [auth[0]["id"]])
-        return ok() if affected else err(7002, "not found")
+        return ok() if affected else err(404, "not found")
     except Exception:
         await db.rollback()
         return err(500, "db error")
@@ -960,10 +990,10 @@ async def delete_virtual(
 ):
     body = await request_data(request)
     if not body.get("id"):
-        return err(7001, "id required")
+        return err(422, "id required")
     try:
         affected = await execute(db, "DELETE FROM crypto_assets WHERE id = ? AND owner_id = ?", [body["id"], auth[0]["id"]])
-        return ok() if affected else err(7002, "not found")
+        return ok() if affected else err(404, "not found")
     except Exception:
         await db.rollback()
         return err(500, "db error")
@@ -982,7 +1012,7 @@ async def todo_list(auth=Depends(bigdata_auth), db: AsyncSession = Depends(get_d
 async def create_todo(request: Request, auth=Depends(bigdata_auth), db: AsyncSession = Depends(get_db)):
     body = await request_data(request)
     if not str(body.get("title") or "").strip():
-        return err(7001, "title required")
+        return err(422, "title required")
     now = now_text()
     todo_id = body.get("id") or f"todo_{uuid.uuid4().hex}"
     row = {
@@ -1002,14 +1032,14 @@ async def create_todo(request: Request, auth=Depends(bigdata_auth), db: AsyncSes
 async def update_todo(request: Request, auth=Depends(bigdata_auth), db: AsyncSession = Depends(get_db)):
     body = await request_data(request)
     if not body.get("id"):
-        return err(7001, "id required")
+        return err(422, "id required")
     allowed = ("title", "detail", "status", "level")
     updates = [(key, int(body[key]) if key == "level" else body[key]) for key in allowed if key in body]
     updates.append(("update_at", now_text()))
     try:
         await execute(db, f"UPDATE todo_table SET {','.join(f'{key} = ?' for key, _ in updates)} WHERE id = ? AND user_id = ?", [value for _, value in updates] + [body["id"], auth[0]["id"]])
         row = await fetch_one(db, "SELECT * FROM todo_table WHERE id = ? AND user_id = ?", [body["id"], auth[0]["id"]])
-        return ok(row) if row else err(7001, "todo not found")
+        return ok(row) if row else err(404, "todo not found")
     except Exception:
         await db.rollback()
         return err(500, "db error")
@@ -1019,11 +1049,11 @@ async def update_todo(request: Request, auth=Depends(bigdata_auth), db: AsyncSes
 async def finish_todo(request: Request, auth=Depends(bigdata_auth), db: AsyncSession = Depends(get_db)):
     body = await request_data(request)
     if not body.get("id"):
-        return err(7001, "id required")
+        return err(422, "id required")
     try:
         await execute(db, "UPDATE todo_table SET status = ?,update_at = ? WHERE id = ? AND user_id = ?", [body.get("status") or "done", now_text(), body["id"], auth[0]["id"]])
         row = await fetch_one(db, "SELECT * FROM todo_table WHERE id = ? AND user_id = ?", [body["id"], auth[0]["id"]])
-        return ok(row) if row else err(7001, "todo not found")
+        return ok(row) if row else err(404, "todo not found")
     except Exception:
         await db.rollback()
         return err(500, "db error")
@@ -1033,7 +1063,7 @@ async def finish_todo(request: Request, auth=Depends(bigdata_auth), db: AsyncSes
 async def delete_todo(request: Request, auth=Depends(bigdata_auth), db: AsyncSession = Depends(get_db)):
     body = await request_data(request)
     if not body.get("id"):
-        return err(7001, "id required")
+        return err(422, "id required")
     try:
         removed = await execute(db, "DELETE FROM todo_table WHERE id = ? AND user_id = ?", [body["id"], auth[0]["id"]])
         return ok({"removed": removed})
@@ -1072,11 +1102,11 @@ async def create_system_message(request: Request, auth=Depends(bigdata_auth), db
 async def read_system_message(request: Request, auth=Depends(bigdata_auth), db: AsyncSession = Depends(get_db)):
     body = await request_data(request)
     if not body.get("id"):
-        return err(7002, "id required")
+        return err(422, "id required")
     try:
         await execute(db, "UPDATE sys_msg_table SET msg_status = 1,update_at = ? WHERE id = ? AND user_id = ?", [now_text(), body["id"], auth[0]["id"]])
         row = await fetch_one(db, "SELECT * FROM sys_msg_table WHERE id = ? AND user_id = ?", [body["id"], auth[0]["id"]])
-        return ok(row) if row else err(7002, "system message not found")
+        return ok(row) if row else err(404, "system message not found")
     except Exception:
         await db.rollback()
         return err(500, "db error")
@@ -1086,7 +1116,7 @@ async def read_system_message(request: Request, auth=Depends(bigdata_auth), db: 
 async def delete_system_message(request: Request, auth=Depends(bigdata_auth), db: AsyncSession = Depends(get_db)):
     body = await request_data(request)
     if not body.get("id"):
-        return err(7002, "id required")
+        return err(422, "id required")
     try:
         removed = await execute(db, "DELETE FROM sys_msg_table WHERE id = ? AND user_id = ?", [body["id"], auth[0]["id"]])
         return ok({"removed": removed})
@@ -1158,7 +1188,7 @@ async def modebuild_detail(kind: str, id: str | None = None, auth=Depends(bigdat
     if not table:
         return err(404, "not found")
     if not id:
-        return err(7001, "id required")
+        return err(422, "id required")
     try:
         if kind in {"flow", "org"}:
             row = await fetch_one(
@@ -1169,10 +1199,14 @@ async def modebuild_detail(kind: str, id: str | None = None, auth=Depends(bigdat
         else:
             row = await fetch_one(db, "SELECT * FROM bigdata_models WHERE id = ? AND kind = ? LIMIT 1", [id, kind])
         if not row:
-            return err(7002, "not found")
-        row["graph_json"] = parse_json(row.get("graph_json")) or {"cells": []}
+            return err(404, "not found")
+        raw = row.get("graph_json")
+        graph = parse_json(raw) if raw else {"cells": []}
+        if not isinstance(graph, dict) or not isinstance(graph.get("cells"), list):
+            return err(422, "已保存的模型格式不正确，已阻止覆盖")
+        row["graph_json"] = graph
         row["kind"] = kind
-        return ok({key: row.get(key) for key in ("id", "user_id", "kind", "name", "cname", "ename", "graph_json", "create_at", "update_at")})
+        return ok({key: row.get(key) for key in ("id", "user_id", "kind", "name", "cname", "ename", "graph_json", "create_at", "update_at", "revision")})
     except Exception:
         await db.rollback()
         return err(500, "db error")
@@ -1207,7 +1241,7 @@ async def modebuild_update(kind: str, request: Request, auth=Depends(bigdata_aut
         return err(404, "not found")
     body = await request_data(request)
     if not body.get("id"):
-        return err(7001, "id required")
+        return err(422, "id required")
     fields = [(field, body[field]) for field in ("name", "cname", "ename") if field in body]
     fields.append(("update_at", now_text()))
     owner = auth[0]["id"]
@@ -1231,16 +1265,25 @@ async def modebuild_save(kind: str, request: Request, auth=Depends(bigdata_auth)
         return err(404, "not found")
     body = await request_data(request)
     if not body.get("id"):
-        return err(7001, "id required")
+        return err(422, "id required")
+    graph = body.get("graph_json")
+    revision = body.get("revision", 0)
+    if not isinstance(graph, dict) or not isinstance(graph.get("cells"), list) or type(revision) is not int:
+        return err(422, "画布数据或版本不正确")
     now, owner = now_text(), auth[0]["id"]
     try:
-        if kind in {"flow", "org"}:
-            await execute(db, f"UPDATE {table} SET graph_json = ?,update_at = ? WHERE id = ? AND user_id = ?", [json_value(body.get("graph_json") or {"cells": []}), now, body["id"], owner])
-            exists = await fetch_one(db, f"SELECT id FROM {table} WHERE id = ? AND user_id = ?", [body["id"], owner])
-        else:
-            await execute(db, "UPDATE bigdata_models SET graph_json=?,update_at=? WHERE id=? AND user_id=? AND kind=?", [json_value(body.get("graph_json") or {"cells": []}), now, body["id"], owner, kind])
-            exists = await fetch_one(db, "SELECT id FROM bigdata_models WHERE id=? AND user_id=? AND kind=?", [body["id"], owner, kind])
-        return ok({"id": body["id"], "update_at": now}) if exists else err(403, "model not found or not owned by user")
+        where = "WHERE id = ? AND user_id = ?"
+        params = [body["id"], owner]
+        if kind == "mind":
+            where += " AND kind = ?"
+            params.append(kind)
+        affected = await execute(db, f"UPDATE {table} SET graph_json=?,update_at=?,revision=revision+1 "
+                                 f"{where} AND revision=?", [json_value(graph), now, *params, revision])
+        if not affected:
+            if await fetch_one(db, f"SELECT id FROM {table} {where}", params):
+                return err(409, "模型已在其他窗口更新，请保留本地草稿并重新加载")
+            return err(403, "model not found or not owned by user")
+        return ok({"id": body["id"], "update_at": now, "revision": revision + 1})
     except Exception:
         await db.rollback()
         return err(500, "db error")
@@ -1253,15 +1296,16 @@ async def modebuild_delete(kind: str, request: Request, auth=Depends(bigdata_aut
         return err(404, "not found")
     body = await request_data(request)
     if not body.get("id"):
-        return err(7001, "id required")
+        return err(422, "id required")
     try:
-        if kind in {"flow", "org"}:
-            removed = await execute(db, f"DELETE FROM {table} WHERE id = ? AND user_id = ?", [body["id"], auth[0]["id"]])
-        else:
-            removed = await execute(db, "DELETE FROM bigdata_models WHERE id = ? AND user_id = ? AND kind = ?", [body["id"], auth[0]["id"], kind])
-        if not removed:
-            return err(403, "model not found or not owned by user")
-        await execute(db, "DELETE FROM bigdata_model_favorites WHERE model_kind = ? AND model_id = ?", [kind, body["id"]])
+        async with atomic_write(db):
+            if kind in {"flow", "org"}:
+                removed = await execute(db, f"DELETE FROM {table} WHERE id = ? AND user_id = ?", [body["id"], auth[0]["id"]])
+            else:
+                removed = await execute(db, "DELETE FROM bigdata_models WHERE id = ? AND user_id = ? AND kind = ?", [body["id"], auth[0]["id"], kind])
+            if not removed:
+                return err(403, "model not found or not owned by user")
+            await execute(db, "DELETE FROM bigdata_model_favorites WHERE model_kind = ? AND model_id = ?", [kind, body["id"]])
         return ok({"removed": removed})
     except Exception:
         await db.rollback()
@@ -1388,31 +1432,20 @@ async def modebuild_copy(request: Request, auth=Depends(bigdata_auth), db: Async
             return err(403, "target model must belong to the current user")
         graph_json, copied_count = copy_graph_with_fresh_ids(source.get("graph_json"), target.get("graph_json"))
         now = now_text()
-        if target_kind in {"flow", "org"}:
-            await execute(
-                db,
-                f"UPDATE {model_table(target_kind)} SET graph_json = ?,update_at = ? WHERE id = ? AND user_id = ?",
-                [json_value(graph_json), now, target_id, owner],
-            )
-            exists = await fetch_one(
-                db,
-                f"SELECT id FROM {model_table(target_kind)} WHERE id = ? AND user_id = ?",
-                [target_id, owner],
-            )
-        else:
-            await execute(
-                db,
-                "UPDATE bigdata_models SET graph_json = ?,update_at = ? WHERE id = ? AND user_id = ? AND kind = ?",
-                [json_value(graph_json), now, target_id, owner, target_kind],
-            )
-            exists = await fetch_one(
-                db,
-                "SELECT id FROM bigdata_models WHERE id = ? AND user_id = ? AND kind = ?",
-                [target_id, owner, target_kind],
-            )
-        if not exists:
-            return err(403, "target model is not owned by the current user")
-        return ok({"target_id": target_id, "copied_cells": copied_count, "update_at": now})
+        expected = target.get("revision", 0)
+        if body.get("target_revision", expected) != expected:
+            return err(409, "目标画布已经更新，请重新加载后复制")
+        where = "WHERE id = ? AND user_id = ?"
+        params = [target_id, owner]
+        if target_kind == "mind":
+            where += " AND kind = ?"
+            params.append(target_kind)
+        affected = await execute(db, f"UPDATE {model_table(target_kind)} SET graph_json=?,update_at=?,"
+                                 f"revision=revision+1 {where} AND revision=?",
+                                 [json_value(graph_json), now, *params, expected])
+        if not affected:
+            return err(409, "目标画布已变化，请重新加载后复制")
+        return ok({"target_id": target_id, "copied_cells": copied_count, "update_at": now, "revision": expected + 1})
     except Exception:
         await db.rollback()
         return err(500, "db error")
@@ -1422,11 +1455,12 @@ async def modebuild_copy(request: Request, auth=Depends(bigdata_auth), db: Async
 async def modebuild_clear(auth=Depends(bigdata_auth), db: AsyncSession = Depends(get_db)):
     owner = auth[0]["id"]
     try:
-        removed = {
-            "flow": await execute(db, "DELETE FROM flow_chart_table WHERE user_id = ?", [owner]),
-            "org": await execute(db, "DELETE FROM org_chart_table WHERE user_id = ?", [owner]),
-            "other": await execute(db, "DELETE FROM bigdata_models WHERE user_id = ?", [owner]),
-        }
+        async with atomic_write(db):
+            removed = {
+                "flow": await execute(db, "DELETE FROM flow_chart_table WHERE user_id = ?", [owner]),
+                "org": await execute(db, "DELETE FROM org_chart_table WHERE user_id = ?", [owner]),
+                "other": await execute(db, "DELETE FROM bigdata_models WHERE user_id = ?", [owner]),
+            }
         removed["total"] = sum(removed.values())
         return ok(removed)
     except Exception:
@@ -1477,8 +1511,10 @@ def file_items_from_disk() -> list[dict[str, Any]]:
 
 async def scan_upload_metadata(db: AsyncSession):
     inserted = failed = 0
+    from app.api.files import disk_hash
     for item in file_items_from_disk():
         try:
+            item["hash"] = await disk_hash(settings.upload_dir / item["tus_id"])
             await execute(db, """INSERT INTO file_table (hash,tus_id,name,extension,size,time)
                 VALUES (?,?,?,?,?,?) ON DUPLICATE KEY UPDATE tus_id=VALUES(tus_id),name=VALUES(name),
                 extension=VALUES(extension),size=VALUES(size),time=VALUES(time)""",
@@ -1497,11 +1533,6 @@ async def file_list(auth=Depends(bigdata_auth), db: AsyncSession = Depends(get_d
             INNER JOIN bigdata_file_owners o ON o.file_hash = f.hash
             WHERE o.owner_id = ? ORDER BY f.time DESC""", [auth[0]["id"]])
         if not rows:
-            await scan_upload_metadata(db)
-            rows = await fetch_all(db, """SELECT f.* FROM file_table f
-                INNER JOIN bigdata_file_owners o ON o.file_hash = f.hash
-                WHERE o.owner_id = ? ORDER BY f.time DESC""", [auth[0]["id"]])
-        if not rows:
             return ok([])
         for row in rows:
             if not row.get("extension"):
@@ -1515,7 +1546,7 @@ async def file_list(auth=Depends(bigdata_auth), db: AsyncSession = Depends(get_d
 @router.get("/file/check")
 async def file_check(hash: str | None = None, auth=Depends(bigdata_auth), db: AsyncSession = Depends(get_db)):
     if not hash:
-        return err(7001, "hash required")
+        return err(422, "hash required")
     try:
         row = await fetch_one(db, """SELECT f.* FROM file_table f
             INNER JOIN bigdata_file_owners o ON o.file_hash = f.hash
@@ -1528,6 +1559,8 @@ async def file_check(hash: str | None = None, auth=Depends(bigdata_auth), db: As
 
 @router.post("/file/rescan")
 async def file_rescan(auth=Depends(bigdata_auth), db: AsyncSession = Depends(get_db)):
+    if "file_admin" not in auth[0].get("appRuleList", []):
+        return err(403, "仅允许文件管理员重扫")
     try:
         return ok(await scan_upload_metadata(db))
     except Exception:
@@ -1540,7 +1573,10 @@ async def save_hash(request: Request, auth=Depends(bigdata_auth), db: AsyncSessi
     body = await request_data(request)
     tus_id = str(body.get("tus_id") or body.get("hash") or "").strip()
     if not tus_id or Path(tus_id).name != tus_id or any(char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for char in tus_id):
-        return err(7001, "valid tus_id required")
+        return err(422, "valid tus_id required")
+    session = await fetch_one(db, "SELECT owner_id FROM bigdata_upload_owners WHERE upload_id=? FOR UPDATE", [tus_id])
+    if not session or session.get("owner_id") != str(auth[0]["id"]):
+        return err(403, "上传会话无效")
     file_path = settings.upload_dir / tus_id
     meta_path = settings.upload_dir / f"{tus_id}.info"
     if not meta_path.is_file():
@@ -1575,20 +1611,25 @@ async def save_hash(request: Request, auth=Depends(bigdata_auth), db: AsyncSessi
             extension = ""
         created_at = datetime.fromtimestamp(file_path.stat().st_mtime)
 
-        existing = await fetch_one(db, "SELECT * FROM file_table WHERE hash = ? LIMIT 1", [file_hash])
-        existing_tus_id = str((existing or {}).get("tus_id") or (existing or {}).get("hash") or "")
-        existing_path = settings.upload_dir / existing_tus_id if existing_tus_id else None
-        if existing and existing_tus_id != tus_id and existing_path and existing_path.is_file():
+        async with atomic_write(db):
+            existing = await fetch_one(db, "SELECT * FROM file_table WHERE hash = ? LIMIT 1 FOR UPDATE", [file_hash])
+            existing_tus_id = str((existing or {}).get("tus_id") or (existing or {}).get("hash") or "")
+            existing_path = settings.upload_dir / existing_tus_id if existing_tus_id else None
+            if existing and existing_tus_id != tus_id and existing_path and existing_path.is_file():
+                await execute(db, "INSERT INTO bigdata_file_owners (owner_id,file_hash,tus_id,created_at) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE tus_id=VALUES(tus_id)", [auth[0]["id"], file_hash, existing_tus_id, created_at])
+                duplicate = True
+            else:
+                duplicate = False
+
+                await execute(db, """INSERT INTO file_table (hash,tus_id,name,extension,size,time) VALUES (?,?,?,?,?,?)
+                    ON DUPLICATE KEY UPDATE tus_id=VALUES(tus_id),name=VALUES(name),extension=VALUES(extension),
+                    size=VALUES(size),time=VALUES(time)""",
+                    [file_hash, tus_id, name, extension, size, created_at])
+                await execute(db, "INSERT INTO bigdata_file_owners (owner_id,file_hash,tus_id,created_at) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE tus_id=VALUES(tus_id)", [auth[0]["id"], file_hash, tus_id, created_at])
+        if duplicate:
             file_path.unlink(missing_ok=True)
             meta_path.unlink(missing_ok=True)
-            await execute(db, "INSERT INTO bigdata_file_owners (owner_id,file_hash,tus_id,created_at) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE tus_id=VALUES(tus_id)", [auth[0]["id"], file_hash, existing_tus_id, created_at])
             return ok({**existing, "duplicate": True})
-
-        await execute(db, """INSERT INTO file_table (hash,tus_id,name,extension,size,time) VALUES (?,?,?,?,?,?)
-            ON DUPLICATE KEY UPDATE tus_id=VALUES(tus_id),name=VALUES(name),extension=VALUES(extension),
-            size=VALUES(size),time=VALUES(time)""",
-            [file_hash, tus_id, name, extension, size, created_at])
-        await execute(db, "INSERT INTO bigdata_file_owners (owner_id,file_hash,tus_id,created_at) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE tus_id=VALUES(tus_id)", [auth[0]["id"], file_hash, tus_id, created_at])
         saved_record = await fetch_one(db, "SELECT * FROM file_table WHERE hash = ? LIMIT 1", [file_hash])
         return ok({**(saved_record or {}), "duplicate": False})
     except Exception:
@@ -1601,17 +1642,20 @@ async def delete_file(request: Request, auth=Depends(bigdata_auth), db: AsyncSes
     body = await request_data(request)
     file_hash = body.get("hash")
     if not file_hash:
-        return err(7001, "hash required")
+        return err(422, "hash required")
     try:
-        row = await fetch_one(db, """SELECT f.* FROM file_table f
-            INNER JOIN bigdata_file_owners o ON o.file_hash = f.hash
-            WHERE (f.hash = ? OR f.tus_id = ?) AND o.owner_id = ? LIMIT 1""", [file_hash, file_hash, auth[0]["id"]])
-        if not row:
-            return ok({"removed": 0})
-        tus_id = str(row.get("tus_id") or "")
-        await execute(db, "DELETE FROM bigdata_file_owners WHERE owner_id = ? AND file_hash = ?", [auth[0]["id"], row["hash"]])
-        remaining = await fetch_one(db, "SELECT COUNT(1) AS total FROM bigdata_file_owners WHERE file_hash = ?", [row["hash"]])
-        if int((remaining or {}).get("total", 0)) == 0:
+        async with atomic_write(db):
+            row = await fetch_one(db, """SELECT f.* FROM file_table f
+                INNER JOIN bigdata_file_owners o ON o.file_hash = f.hash
+                WHERE (f.hash = ? OR f.tus_id = ?) AND o.owner_id = ? LIMIT 1 FOR UPDATE""", [file_hash, file_hash, auth[0]["id"]])
+            if not row:
+                return ok({"removed": 0})
+            tus_id = str(row.get("tus_id") or "")
+            await execute(db, "DELETE FROM bigdata_file_owners WHERE owner_id = ? AND file_hash = ?", [auth[0]["id"], row["hash"]])
+            remaining = await fetch_one(db, "SELECT owner_id FROM bigdata_file_owners WHERE file_hash = ? LIMIT 1 FOR UPDATE", [row["hash"]])
+            if not remaining:
+                await execute(db, "DELETE FROM file_table WHERE hash = ?", [row["hash"]])
+        if not remaining:
             if tus_id and Path(tus_id).name == tus_id:
                 for path in (
                     settings.upload_dir / tus_id,
@@ -1623,7 +1667,6 @@ async def delete_file(request: Request, auth=Depends(bigdata_auth), db: AsyncSes
                         path.unlink(missing_ok=True)
                     except OSError:
                         pass
-            await execute(db, "DELETE FROM file_table WHERE hash = ?", [row["hash"]])
         return ok({"removed": 1})
     except Exception:
         await db.rollback()

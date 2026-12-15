@@ -656,7 +656,7 @@ async def get_form_template(key: str, version: int = Query(0)):
             return fail(7404, "版本不存在")
         result["schema"] = snapshot["schema"]
         result["rules"] = snapshot["rules"]
-        result["meta"] = {**template["meta"], "version": version}
+        result["meta"] = {**snapshot.get("meta", template["meta"]), "version": version, "status": "published"}
     return ok(result)
 
 
@@ -668,31 +668,43 @@ async def save_form_template_draft(key: str, payload: dict[str, Any] = Body(...)
         "rules": [],
         "versions": [],
     })
+    revision = template["meta"].get("revision", 0)
+    if payload.get("revision", revision) != revision:
+        return fail(7409, "模板已被更新，请重新加载后再保存")
+    if any(not isinstance(payload.get(k, []), list) for k in ("schema", "rules")):
+        return fail(7004, "字段和规则必须为数组")
     if "schema" in payload:
         template["schema"] = payload["schema"]
     if "rules" in payload:
         template["rules"] = payload["rules"]
     meta = payload.get("meta")
     if isinstance(meta, dict):
-        template["meta"].update({k: v for k, v in meta.items() if k != "version"})
+        template["meta"].update({k: v for k, v in meta.items() if k in {"name", "type", "scope", "layout"}})
+    template["meta"]["revision"] = revision + 1
     template["meta"]["status"] = "draft"
     return ok(template, "草稿已保存")
 
 
 @router.post("/form-templates/{key}/publish", dependencies=[Depends(require_auth)])
-async def publish_form_template(key: str):
+async def publish_form_template(key: str, revision: int | None = None):
     template = store.form_templates.get(key)
     if not template:
         return fail(7404, "模板不存在")
+    if revision is not None and revision != template["meta"].get("revision", 0):
+        return fail(7409, "模板已被修改，发布已停止")
+    if template["meta"]["status"] != "draft":
+        return fail(7409, "没有可发布的草稿")
     versions = template.setdefault("versions", [])
     highest = max([int(template["meta"].get("version") or 0)] + [int(item["version"]) for item in versions])
     next_version = highest + 1
     versions.append({
         "version": next_version,
+        "meta": deepcopy(template["meta"]),
         "schema": deepcopy(template["schema"]),
         "rules": deepcopy(template["rules"]),
         "publishedAt": store.now(),
     })
+    template["meta"]["revision"] = template["meta"].get("revision", 0) + 1
     template["meta"]["version"] = next_version
     template["meta"]["status"] = "published"
     return ok(template["meta"], "模板已发布")
@@ -709,6 +721,9 @@ async def rollback_form_template(key: str, payload: dict[str, Any] = Body(...)):
         return fail(7404, "版本不存在")
     template["schema"] = deepcopy(snapshot["schema"])
     template["rules"] = deepcopy(snapshot["rules"])
+    revision = template["meta"].get("revision", 0)
+    template["meta"].update(deepcopy(snapshot.get("meta", {})))
+    template["meta"]["revision"] = revision + 1
     template["meta"]["version"] = target
     template["meta"]["status"] = "published"
     return ok(template["meta"], f"已回滚到 v{target}")
@@ -728,6 +743,10 @@ async def create_form_instance(payload: dict[str, Any] = Body(...), auth=Depends
     template = store.form_templates.get(key)
     if not template:
         return fail(7404, "模板不存在")
+    if template["meta"]["status"] != "published" or not template["meta"].get("version"):
+        return fail(7409, "请先发布模板，再提交正式实例")
+    if payload.get("version", template["meta"]["version"]) != template["meta"]["version"]:
+        return fail(7409, "模板版本已变化，请重新加载")
     values = payload.get("values")
     if not isinstance(values, dict):
         return fail(7004, "表单数据必须为对象")

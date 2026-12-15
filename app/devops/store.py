@@ -57,6 +57,7 @@ class Store:
                 template["versions"] = [
                     {
                         "version": index,
+                        "meta": deepcopy(meta),
                         "schema": deepcopy(template.get("schema", [])),
                         "rules": deepcopy(template.get("rules", [])),
                         "publishedAt": published_at,

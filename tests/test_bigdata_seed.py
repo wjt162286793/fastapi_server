@@ -1,4 +1,5 @@
 import asyncio
+from unittest.mock import AsyncMock
 import json
 import uuid
 
@@ -83,7 +84,9 @@ def test_clear_models_is_scoped_to_authenticated_owner(monkeypatch):
 
     monkeypatch.setattr(bigdata, "execute", execute)
 
-    result = asyncio.run(bigdata.modebuild_clear([{"id": "current-user"}], object()))
+    db = AsyncMock(info={})
+    result = asyncio.run(bigdata.modebuild_clear([{"id": "current-user"}], db))
+    db.commit.assert_awaited_once()
 
     assert result["code"] == 200
     assert result["data"] == {"flow": 4, "org": 3, "other": 2, "total": 9}
@@ -207,7 +210,8 @@ def test_copy_model_api_appends_graph_only_to_owned_target(monkeypatch):
     assert result["data"]["copied_cells"] == 1
     sql, params = statements[0]
     assert "WHERE id = ? AND user_id = ? AND kind = ?" in sql
-    assert params[2:] == ["target", "current-user", "mind"]
+    assert params[2:] == ["target", "current-user", "mind", 0]
+    assert "AND revision=?" in sql
     copied_graph = json.loads(params[0])
     assert len(copied_graph["cells"]) == 2
     assert copied_graph["cells"][0]["id"] == "existing-node"
@@ -276,7 +280,7 @@ def test_model_save_rejects_non_owner(monkeypatch):
 
     async def execute(_db, sql, params=None):
         statements.append((sql, params))
-        return 1
+        return 0
 
     async def fetch_one(_db, _sql, _params=None):
         return None
@@ -290,4 +294,4 @@ def test_model_save_rejects_non_owner(monkeypatch):
     assert result["code"] == 403
     sql, params = statements[0]
     assert "WHERE id = ? AND user_id = ?" in sql
-    assert params[-2:] == ["other-model", "current-user"]
+    assert params[-3:] == ["other-model", "current-user", 0]
