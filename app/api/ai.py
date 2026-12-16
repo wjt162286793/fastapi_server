@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import StreamingResponse
+from app.api.conversations import router as aisys_router
 from openai import AsyncOpenAI
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,7 +16,7 @@ from app.core.auth import auth_dependency
 from app.core.db import fetch_all, fetch_one, get_db
 
 
-aisys_router = APIRouter(dependencies=[Depends(auth_dependency("aisystem"))])
+
 assistant_router = APIRouter()
 sessions: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
@@ -27,53 +27,6 @@ def get_session_history(user_id: str | int, session_id: str) -> list[dict[str, A
     if key not in sessions and len(sessions) >= 512:
         sessions.pop(next(iter(sessions)))
     return sessions.setdefault(key, [])
-
-
-def event_stream_error(message: str):
-    async def generate():
-        yield f"event: error\ndata: {json.dumps({'error': message}, ensure_ascii=False)}\n\n"
-    return StreamingResponse(generate(), status_code=500, media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
-
-
-@aisys_router.options("/")
-async def ai_options():
-    return StreamingResponse(iter(()), status_code=204, headers={"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type"})
-
-
-@aisys_router.post("/")
-@aisys_router.post("")
-async def ai_stream(request: Request):
-    body = await request_data(request)
-    message = str(body.get("message") or "").strip()
-    if not message or len(message) > 8000:
-        return {"code": 422, "msg": "消息长度应为 1 至 8000 字符"}
-    if not settings.ai_api_key:
-        return event_stream_error("AI_API_KEY未配置")
-
-    async def generate():
-        client = AsyncOpenAI(api_key=settings.ai_api_key, base_url=settings.ai_base_url)
-        try:
-            stream = await client.chat.completions.create(
-                model=settings.ai_model,
-                messages=[{"role": "user", "content": message}],
-                stream=True,
-            )
-            yield 'event: connected\ndata: {"status": "Stream-Started"}\n\n'
-            async for chunk in stream:
-                content = chunk.choices[0].delta.content or ""
-                if content:
-                    yield f"data: {json.dumps({'content': content}, ensure_ascii=False)}\n\n"
-            yield 'event: end\ndata: {"status": "Stream-Completed"}\n\n'
-        except Exception:
-            yield 'event: error\ndata: {"error": "Stream generation failed"}\n\n'
-        finally:
-            await client.close()
-
-    return StreamingResponse(
-        generate(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Content-Type"},
-    )
 
 
 def knowledge_chunks() -> list[dict[str, str]]:

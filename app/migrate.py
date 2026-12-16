@@ -3,7 +3,7 @@ import asyncio
 from app.api import bigdata, files, exchange
 from app.core.db import SessionLocal, engine, execute, fetch_one
 
-VERSION = 2
+VERSION = 3
 
 
 async def migrate(db):
@@ -21,6 +21,27 @@ async def migrate(db):
             await execute(db, "INSERT INTO integration_migrations (version) VALUES (1)")
         if not await fetch_one(db, "SHOW COLUMNS FROM bigdata_upload_owners LIKE 'result_hash'"):
             await execute(db, "ALTER TABLE bigdata_upload_owners ADD COLUMN result_hash VARCHAR(64) NULL")
+        await execute(db, """CREATE TABLE IF NOT EXISTS ai_conversations (
+            id CHAR(32) PRIMARY KEY, owner_id VARCHAR(80) NOT NULL, workspace CHAR(64) NOT NULL,
+            title VARCHAR(100) NOT NULL, revision INT NOT NULL DEFAULT 0,
+            updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+            KEY by_owner(owner_id,workspace,updated_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""")
+        await execute(db, """CREATE TABLE IF NOT EXISTS ai_turns (
+            conversation_id CHAR(32) NOT NULL, seq INT NOT NULL,
+            question TEXT NOT NULL, answer MEDIUMTEXT NOT NULL, sources MEDIUMTEXT NOT NULL,
+            mode VARCHAR(16) NOT NULL, PRIMARY KEY(conversation_id,seq),
+            FOREIGN KEY(conversation_id) REFERENCES ai_conversations(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""")
+        await execute(db, """CREATE TABLE IF NOT EXISTS ai_knowledge (
+            source_id VARCHAR(180) PRIMARY KEY, title VARCHAR(200) NOT NULL, content TEXT NOT NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""")
+        from app.api.ai import knowledge_chunks
+        for item in knowledge_chunks():
+            title = item["text"].splitlines()[0].lstrip("# ").strip()[:200]
+            if len(item["text"].splitlines()) > 1:
+                await execute(db, """INSERT IGNORE INTO ai_knowledge(source_id,title,content)
+                    VALUES (?,?,?)""", [item["id"], title, item["text"][:4000]])
         await execute(db, "INSERT INTO integration_migrations (version) VALUES (?)", [VERSION])
     finally:
         await fetch_one(db, "SELECT RELEASE_LOCK(CONCAT(DATABASE(), '-integration-migration'))")

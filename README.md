@@ -45,7 +45,7 @@ flowchart LR
 | 大文件上传 | `POST /fileMode/upload-chunk` → `POST /fileMode/complete-upload` | [文件路由](app/api/files.py) 检查归属、片号和总大小，完成后按内容去重 |
 | 数据工作台 | `POST /bigdata/assets/import` | [数据接口](app/api/bigdata.py) 处理资产导入、图表、工作台和模型版本 |
 | 模拟交易 | `/exchange/*` · `WS /pay` | [交易接口](app/api/exchange.py) 与 [WebSocket 入口](app/main.py) 提供行情和模拟订单状态 |
-| AI 对话 | `POST /aisys/` · `POST /assistant/chat` | [AI 路由](app/api/ai.py) 支持流式响应及本地 Markdown 检索，模型调用需要单独配置 |
+| AI 对话 | `POST /aisys/` · `POST /assistant/chat` | [MySQL 对话记忆与轻量 RAG](docs/chat.md)，支持 DeepSeek 流式输出、资料溯源与无密钥摘录模式 |
 | 运维原型 | `/devops/*` | [演示接口](app/devops/) 使用进程内数据，重启后复位，不连接真实构建或部署主机 |
 
 ## 快速启动

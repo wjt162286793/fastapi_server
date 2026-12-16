@@ -1,0 +1,2 @@
+FROM bt-integration-api:20261215
+COPY app/ /srv/app/
