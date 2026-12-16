@@ -226,12 +226,15 @@ async def login_by_password(
         return {"ok": False, "code": 7005, "msg": "账号已被禁用"}
     if app_name and app_name not in user["appRuleList"]:
         return {"ok": False, "code": 7006, "msg": "当前账号无权限访问该系统"}
-    if user.get("_persisted") and not str(user["passwordHash"]).startswith("$argon2id$"):
+    if user.get("_persisted") and (
+        not str(user["passwordHash"]).startswith("$argon2id$")
+        or password_hasher.check_needs_rehash(user["passwordHash"])
+    ):
         try:
             await execute(
                 db,
-                "UPDATE integration_users SET password_salt = ?, password_hash = ?, updated_at = NOW() WHERE id = ?",
-                ["argon2id", await asyncio.to_thread(password_hasher.hash, password), user["id"]],
+                "UPDATE integration_users SET password_salt = ?, password_hash = ?, updated_at = NOW() WHERE id = ? AND password_hash = ?",
+                ["argon2id", await asyncio.to_thread(password_hasher.hash, password), user["id"], user["passwordHash"]],
             )
         except Exception:
             await db.rollback()

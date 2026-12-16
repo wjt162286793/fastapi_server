@@ -10,8 +10,8 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.auth import request_data
-from app.core.auth import auth_dependency, build_user_info, login_by_password
+from app.api.auth import password_login, prevent_auth_cache, request_data
+from app.core.auth import auth_dependency, build_user_info
 from app.core.db import execute, fetch_all, fetch_one, get_db
 
 
@@ -70,20 +70,12 @@ pay_types = {"buy", "sell"}
 pay_channels = {"zfb", "wx"}
 
 
-@router.post("/login")
+@router.post("/login", dependencies=[Depends(prevent_auth_cache)])
 async def exchange_login(request: Request, db: AsyncSession = Depends(get_db)):
-    body = await request_data(request)
-    account = str(body.get("account") or "").strip()
-    password = str(body.get("password") or "")
-    if not account or not password:
-        return {"code": 7004, "msg": "账号或密码不能为空"}
-    client_ip = request.client.host if request.client else None
-    result = await login_by_password(db, account, password, "exchange", client_ip)
-    result.pop("ok", None)
-    return result
+    return await password_login(request, db, "/exchange/login")
 
 
-@protected.get("/userInfo")
+@protected.get("/userInfo", dependencies=[Depends(prevent_auth_cache)])
 async def exchange_user_info(auth=Depends(exchange_auth)):
     user, token = auth
     return {"code": 200, "msg": "success", "data": build_user_info(user, token)}

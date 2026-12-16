@@ -1,0 +1,17 @@
+**
+!requirements-runtime.txt
+!app/
+!app/**
+!public/
+!public/html/
+!public/html/**
+!public/stylesheets/
+!public/stylesheets/**
+**/__pycache__/
+**/*.pyc
+**/.env*
+**/*.pem
+**/*.key
+!wheelhouse/
+!wheelhouse/README.md
+!wheelhouse/*.whl

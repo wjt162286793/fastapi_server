@@ -1,17 +1,36 @@
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
-from fastapi.responses import PlainTextResponse
+from fastapi import APIRouter, Depends, Request, Response
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import auth_dependency, build_user_info, login_by_password, register_user, revoke_access_token
+from app.core.credentials import credential_data, public_config
 from app.core.db import get_db
 from app.schemas.auth import LoginRequest, RegisterRequest
 
 
-router = APIRouter()
+def prevent_auth_cache(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+
+
+router = APIRouter(dependencies=[Depends(prevent_auth_cache)])
 protected_auth = auth_dependency()
+
+
+@router.get("/auth/public-key")
+def auth_public_key():
+    return JSONResponse(public_config(), headers={"Cache-Control": "no-store"})
+
+
+async def read_credentials(request: Request, path: str) -> dict[str, Any]:
+    try:
+        body = await request_data(request)
+    except (ValueError, RecursionError):
+        return {}
+    return await credential_data(body, path, request.url.scheme == "https")
+
 
 async def request_data(request: Request) -> dict[str, Any]:
     content_type = request.headers.get("content-type", "")
@@ -29,12 +48,17 @@ async def request_data(request: Request) -> dict[str, Any]:
 
 @router.post("/auth/login")
 async def login(request: Request, db: AsyncSession = Depends(get_db)):
+    return await password_login(request, db, "/auth/login")
+
+
+async def password_login(request: Request, db: AsyncSession, path: str):
     try:
-        body = LoginRequest.model_validate(await request_data(request))
+        body = LoginRequest.model_validate(await read_credentials(request, path))
     except ValidationError:
         return {"code": 7004, "msg": "账号或密码不能为空"}
     client_ip = request.client.host if request.client else None
-    result = await login_by_password(db, body.account, body.password, body.appName, client_ip)
+    scope = {"/auth/login": body.appName, "/exchange/login": "exchange"}.get(path)
+    result = await login_by_password(db, body.account, body.password, scope, client_ip)
     result.pop("ok", None)
     return result
 
@@ -42,7 +66,7 @@ async def login(request: Request, db: AsyncSession = Depends(get_db)):
 @router.post("/auth/register")
 async def register(request: Request, db: AsyncSession = Depends(get_db)):
     try:
-        body = RegisterRequest.model_validate(await request_data(request))
+        body = RegisterRequest.model_validate(await read_credentials(request, "/auth/register"))
     except ValidationError as exc:
         first_error = exc.errors()[0]
         return {"code": 7004, "msg": first_error.get("msg", "注册信息无效")}
@@ -69,15 +93,7 @@ async def portal_index():
 
 @router.post("/portal/login")
 async def portal_login(request: Request, db: AsyncSession = Depends(get_db)):
-    body = await request_data(request)
-    account = str(body.get("account") or "").strip()
-    password = str(body.get("password") or "")
-    if not account or not password:
-        return {"code": 7004, "msg": "账号或密码不能为空"}
-    client_ip = request.client.host if request.client else None
-    result = await login_by_password(db, account, password, client_ip=client_ip)
-    result.pop("ok", None)
-    return result
+    return await password_login(request, db, "/portal/login")
 
 
 @router.get("/portal/userInfo")
@@ -88,15 +104,7 @@ async def portal_user_info(auth=Depends(protected_auth)):
 
 @router.post("/devops/login")
 async def devops_login(request: Request, db: AsyncSession = Depends(get_db)):
-    body = await request_data(request)
-    account = str(body.get("account") or "").strip()
-    password = str(body.get("password") or "")
-    if not account or not password:
-        return {"code": 7004, "msg": "账号或密码不能为空"}
-    client_ip = request.client.host if request.client else None
-    result = await login_by_password(db, account, password, client_ip=client_ip)
-    result.pop("ok", None)
-    return result
+    return await password_login(request, db, "/devops/login")
 
 
 @router.get("/devops/userInfo")

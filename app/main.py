@@ -12,6 +12,7 @@ from app.api import ai, auth, bigdata, exchange, files
 from app.devops import api as devops_api
 from app.config import PROJECT_ROOT, settings
 from app.core.cache import close_redis, get_redis
+from app.core.credentials import private_key
 from app.core.auth import AuthFailure, auth_dependency, authenticate
 from app.core.db import SessionLocal, engine, fetch_one, get_db
 
@@ -20,6 +21,9 @@ from app.core.db import SessionLocal, engine, fetch_one, get_db
 async def lifespan(_: FastAPI):
     if len(settings.jwt_secret_key.encode()) < 32 or settings.jwt_secret_key == settings.auth_token_secret:
         raise RuntimeError("请配置至少 32 字节且独立的 JWT_SECRET_KEY")
+    if settings.auth_private_key_file and not settings.redis_url:
+        raise RuntimeError("配置共享登录密钥时必须启用 Redis")
+    await asyncio.to_thread(private_key)
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
     redis = get_redis()
     try:
@@ -44,7 +48,10 @@ app.add_middleware(
 
 @app.exception_handler(AuthFailure)
 async def auth_failure_handler(_: Request, exc: AuthFailure):
-    return JSONResponse(status_code=200, content={"code": exc.code, "msg": exc.message})
+    return JSONResponse(
+        status_code=200, content={"code": exc.code, "msg": exc.message},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/", response_class=PlainTextResponse)

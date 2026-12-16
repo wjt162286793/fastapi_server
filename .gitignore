@@ -14,3 +14,6 @@ wjt_sql_v1.sql
 
 # 含个人真实姓名的本地示例数据
 public/json/data1.json
+*.pem
+*.key
+/wheelhouse/*.whl

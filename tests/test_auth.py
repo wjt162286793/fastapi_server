@@ -282,7 +282,7 @@ def test_devops_login_endpoint_does_not_apply_an_app_permission_scope(monkeypatc
     monkeypatch.setattr(auth_api, "login_by_password", fake_login_by_password)
     app.dependency_overrides[get_db] = fake_db
     try:
-        response = TestClient(app).post(
+        response = TestClient(app, base_url="https://testserver").post(
             "/devops/login",
             json={"account": "new.user", "password": "valid-password"},
         )
@@ -345,7 +345,7 @@ def test_register_endpoint_validates_and_delegates(monkeypatch):
     monkeypatch.setattr(auth_api, "register_user", fake_register_user)
     app.dependency_overrides[get_db] = fake_db
     try:
-        client = TestClient(app)
+        client = TestClient(app, base_url="https://testserver")
         response = client.post(
             "/auth/register",
             json={"account": "New.User", "password": "A-long-test-password-123", "displayName": "New User"},

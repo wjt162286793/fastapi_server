@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     jwt_audience: str = "integration-apps"
     redis_url: str = ""
     redis_password: str = ""
+    auth_private_key_file: Path | None = None
     auth_login_attempt_limit: int = 8
     auth_login_attempt_window: int = 900
     ai_base_url: str = "https://api.deepseek.com/v1"

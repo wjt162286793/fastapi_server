@@ -7,6 +7,10 @@
 - Python 3.11 或更新版本
 - MySQL 5.7+
 
+## Docker 部署
+
+本服务提供 Dockerfile。请将 fastapi_server 与 integration_project 放在同一父目录，在 integration_project 中启动 compose.yaml。启动脚本生成独立配置，等待 MySQL 和 Redis 可用后自动执行迁移，再启动 FastAPI。容器不读取开发用的 .env。容器版文档见 http://127.0.0.1:8151/docs 。离线依赖说明见 [wheelhouse](wheelhouse/README.md)。
+
 ## 安装与启动
 
 在本目录执行：
@@ -49,13 +53,22 @@ mysql+aiomysql://用户名:密码@主机:3306/intergration?charset=utf8mb4
 - `POST /aisys/`：受统一认证保护的 SSE 大模型响应
 - `POST /assistant/chat`：本地 Markdown 检索、会话记忆和可选模型工具调用
 - `WS /pay`：支付订单状态轮询
-- `/html/*`、`/json/*`、`/stylesheets/*`：原有静态文件
+- `/html/*`、`/stylesheets/*`：原有静态文件
 
 统一认证接口仍返回原有的 `code`、`msg`、`data` 结构，受保护接口使用 `Authorization: Bearer <token>`。`POST /auth/register` 要求 8 至 128 位密码，密码以 Argon2id 哈希存储；已有 PBKDF2 账号在成功登录后逐步升级。`POST /auth/login` 返回 HS256 JWT，默认有效期 12 小时，可由 `JWT_ACCESS_TOKEN_EXPIRES_IN` 配置；迁移期间仍验证旧 HMAC token。
 
 主应用、交易所、大数据与 AI 共用 `intergration_token`，前端请求统一携带 Bearer token。自助注册的应用规则为 `main`、`exchange`、`bigdata`、`aisystem`。按当前原型决策，DevOps 接口只校验登录 token，不单独要求 `devops` scope；因此所有已登录用户都可访问 DevOps 演示接口，不能将当前权限管理页视为生产级 RBAC。
 
 DevOps 模块使用进程内存和静态 seed 数据，服务重启后写入恢复为初始数据；流水线与编排执行返回模拟结果，不会连接真实 Git、构建器或部署主机。它适合展示页面、接口联调与表单配置器，不适合承载生产资源或执行真实部署。
+
+## 登录传输与兼容
+
+五个浏览器应用先请求 GET /auth/public-key 取得 SPKI 公钥和服务端时间，再提交仅含 jwe 字段的 JSON。凭据使用紧凑 JWE，固定 RSA-OAEP-256 与 A256GCM，绑定目标接口、服务端时间和随机请求编号。服务端接受 90 秒内的请求，允许最多 5 秒的时钟偏差。重复或无效请求返回业务码 7010，请重新提交。登录成功后仍沿用现有 Bearer 会话。注册和密码校验使用 Argon2id，成功登录时会根据当前参数更新旧哈希。
+
+- 本地单进程默认生成临时 RSA 私钥。服务重启后旧请求需要重新提交。未启用 Redis 时，进程内记录最多保留 4096 个未清理编号，仅用于本地单进程。
+- 多进程或多副本需要在所有实例配置相同的 AUTH_PRIVATE_KEY_FILE，指向仓库外仅服务可读的 RSA PEM 文件，密钥至少 2048 位。使用相同 Redis 实例和数据库记录一次性编号，确保主机时钟同步。不要将私钥提交到 Git。
+- 现有 API 客户端在 HTTPS 下仍可按原结构提交账号密码，这一兼容路径不提供 JWE 的一次性编号校验。普通 HTTP 接口拒绝原格式。反向代理终止 TLS 时仅信任指定网关提供的协议头。公开环境全站启用 HTTPS，避免登录公钥或页面脚本遭到替换，并保护后续会话。参考 [OWASP 身份验证指南](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)。
+- 本地运行 python -m pytest -q，tests/test_credentials.py 覆盖五个登录或注册接口、重复请求、过期、修改密文和接口绑定。
 
 ## 配置
 
