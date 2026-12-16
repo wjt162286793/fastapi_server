@@ -41,6 +41,10 @@ mysql+aiomysql://用户名:密码@主机:3306/intergration?charset=utf8mb4
 
 本项目不在源码中保存原 Express 项目的数据库密码。内置演示用户回退默认关闭；仅可在隔离的本地演示环境通过 `AUTH_DEMO_FALLBACK_ENABLED=true` 显式启用，生产环境必须保持关闭并使用数据库中的正式账号。
 
+## AI 工作台部署检查
+
+升级前备份 MySQL，确认执行 `python -m app.migrate`。版本 v3 初始化会话表和项目知识库，重复启动保留原数据。旧版前端缺少工作区头，前后端应成对更新。详见[会话、检索与部署](chat.md)。
+
 ## 接口迁移
 
 - `GET /`、`/portal`、`/test/*`：健康/示例路由
