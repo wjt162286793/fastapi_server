@@ -5,7 +5,7 @@ from contextlib import suppress
 
 from fastapi import Depends, FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from app.api import ai, auth, bigdata, exchange, files
@@ -15,6 +15,7 @@ from app.core.cache import close_redis, get_redis
 from app.core.credentials import private_key
 from app.core.auth import AuthFailure, auth_dependency, authenticate
 from app.core.db import SessionLocal, engine, fetch_one, get_db
+from app.i18n import prefers_english, translate_json_body
 
 
 @asynccontextmanager
@@ -44,6 +45,39 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def localize_user_messages(request: Request, call_next):
+    response = await call_next(request)
+    if "application/json" not in response.headers.get("content-type", ""):
+        return response
+
+    vary = response.headers.get("vary")
+    if not vary or "accept-language" not in {item.strip().lower() for item in vary.split(",")}:
+        response.headers["Vary"] = f"{vary}, Accept-Language" if vary else "Accept-Language"
+    if not prefers_english(request.headers.get("accept-language")):
+        return response
+
+    body = b"".join([chunk async for chunk in response.body_iterator])
+    try:
+        body = translate_json_body(body)
+    except (UnicodeDecodeError, ValueError, TypeError):
+        pass
+
+    headers = {
+        key: value
+        for key, value in response.headers.items()
+        if key.lower() not in {"content-length", "content-type", "vary"}
+    }
+    headers["Vary"] = response.headers.get("vary", "Accept-Language")
+    return Response(
+        content=body,
+        status_code=response.status_code,
+        headers=headers,
+        media_type=response.media_type,
+        background=response.background,
+    )
 
 
 @app.exception_handler(AuthFailure)

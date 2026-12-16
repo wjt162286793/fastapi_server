@@ -113,6 +113,10 @@ Invoke-RestMethod "$base/fileMode/health"
 3. **反向代理**。前端的 `/mainapi` 等前缀由网关处理。直接请求 FastAPI 时使用上表路径。SSE 关闭代理缓冲，WebSocket 保留协议升级头。
 4. **演示边界**。DevOps 仅校验登录状态，权限页面不能保护生产资源。数据库和文件卷里的真实写入会持久化。公开演示请隔离数据、限制写入和模型用量，保持 `AUTH_DEMO_FALLBACK_ENABLED=false`。
 
+## Internationalization
+
+The API localizes supported user-facing prompts according to `Accept-Language`, while leaving business data and AI-generated content unchanged. See the [internationalization guide](docs/internationalization.md) for the message-field boundary, SSE handling, and instructions for adding translations.
+
 ## 开发与测试
 
 在已安装开发依赖的虚拟环境执行 `python -m pytest -q`。从[登录凭据测试](tests/test_credentials.py)、[接口权限测试](tests/test_api_access.py)和[回归用例](tests/test_regressions.py)开始阅读。提交 [Issue](https://github.com/wjt162286793/fastapi_server/issues) 时附上运行方式、路径、HTTP 状态及脱敏后的业务码，切勿附上令牌或私钥。

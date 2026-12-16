@@ -9,11 +9,12 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, Query
+from fastapi import APIRouter, Body, Depends, Query, Request
 from fastapi.responses import PlainTextResponse
 
 from app.core.auth import auth_dependency
 from app.devops.store import store
+from app.i18n import prefers_english, translate_message
 
 router = APIRouter()
 require_auth = auth_dependency()
@@ -572,10 +573,13 @@ async def get_log(log_id: str):
 
 
 @router.get("/logs/{log_id}/download", dependencies=[Depends(require_auth)])
-async def download_log(log_id: str):
+async def download_log(log_id: str, request: Request):
     record = store.find(store.log_files, log_id)
     if not record:
-        return PlainTextResponse("日志不存在", status_code=404)
+        message = "日志不存在"
+        if prefers_english(request.headers.get("accept-language")):
+            message = translate_message(message)
+        return PlainTextResponse(message, status_code=404)
     body = "\n".join(store.log_content(log_id))
     return PlainTextResponse(
         body,

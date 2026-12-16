@@ -61,7 +61,8 @@ def test_stream_saves_only_completed_answers(monkeypatch, fail):
         yield "two"
 
     async def read():
-        res = await chat.chat(chat.Prompt(message="hello"), ("user", "space"))
+        request = SimpleNamespace(headers={"accept-language": "zh-CN"})
+        res = await chat.chat(chat.Prompt(message="hello"), ("user", "space"), request)
         return [item async for item in res.body_iterator]
 
     monkeypatch.setattr(chat, "completion", fake)

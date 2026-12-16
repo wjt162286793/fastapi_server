@@ -7,7 +7,7 @@ import uuid
 from collections import Counter
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from app.config import settings
 from app.core.auth import authenticate
 from app.core.db import SessionLocal, atomic_write, execute, fetch_all, fetch_one
+from app.i18n import prefers_english, translate_message
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -157,7 +158,7 @@ async def completion(messages):
 
 @router.post("/")
 @router.post("")
-async def chat(prompt: Prompt, owner: Owner):
+async def chat(prompt: Prompt, owner: Owner, request: Request):
     prompt.message = prompt.message.strip()
     if not prompt.message or (not prompt.session_id and prompt.revision):
         raise HTTPException(422, "请检查问题或会话版本")
@@ -174,6 +175,7 @@ async def chat(prompt: Prompt, owner: Owner):
             "SELECT source_id,title,content FROM ai_knowledge ORDER BY source_id")) if prompt.knowledge else []
 
     mode = "model" if settings.ai_api_key else "extract"
+    english = prefers_english(request.headers.get("accept-language"))
     if mode == "extract" and not sources:
         raise HTTPException(422, "当前仅支持资料检索，未找到匹配内容。请尝试“分片上传”或“登录与鉴权”。")
     messages = context(previous)
@@ -203,10 +205,12 @@ async def chat(prompt: Prompt, owner: Owner):
                     raise ValueError("Empty model reply")
             await save(owner, prompt, sid, answer, sources, mode)
         except Conflict:
-            yield event("error", {"error": "会话已更新或删除，请刷新后重试。"})
+            message = "会话已更新或删除，请刷新后重试。"
+            yield event("error", {"error": translate_message(message) if english else message})
         except Exception as exc:
             logger.warning("Chat failed: %s", type(exc).__name__)
-            yield event("error", {"error": "本轮未完成，请检查模型服务或数据库后重试。"})
+            message = "本轮未完成，请检查模型服务或数据库后重试。"
+            yield event("error", {"error": translate_message(message) if english else message})
         else:
             yield event("end", {"id": sid, "revision": prompt.revision+1})
 
