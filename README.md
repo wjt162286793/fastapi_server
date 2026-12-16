@@ -1,95 +1,107 @@
-# Integration Server (FastAPI)
+<div align="center">
 
-这是一个独立的 Python 后端项目，用于替代 `integration_server` 中的 Express 服务。Express 原项目保持不变。本项目保留原 HTTP 路径、主要 JSON 响应结构、MySQL 表结构、静态资源、AI SSE、文件上传以及支付状态 WebSocket。
+<img src="docs/images/cover.png" width="100%" alt="Integration API · FastAPI 异步后端">
 
-## 环境
+# 集成平台 · FastAPI 后端
 
-- Python 3.11 或更新版本
-- MySQL 5.7+
+**用一套异步 API 处理登录、分片上传、流式对话和模拟订单状态。**
 
-## Docker 部署
+[![GitHub Stars](https://img.shields.io/github/stars/wjt162286793/fastapi_server?style=flat&logo=github)](https://github.com/wjt162286793/fastapi_server/stargazers)
+![Python](https://img.shields.io/badge/Python-3.11%2B-3776ab)
+![FastAPI](https://img.shields.io/badge/FastAPI-Async-009688)
+![MySQL](https://img.shields.io/badge/MySQL-8.4-4479a1)
+![Redis](https://img.shields.io/badge/Redis-7.4-d54331)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ed)
 
-本服务提供 Dockerfile。请将 fastapi_server 与 integration_project 放在同一父目录，在 integration_project 中启动 compose.yaml。启动脚本生成独立配置，等待 MySQL 和 Redis 可用后自动执行迁移，再启动 FastAPI。容器不读取开发用的 .env。容器版文档见 http://127.0.0.1:8151/docs 。离线依赖说明见 [wheelhouse](wheelhouse/README.md)。
+[在线体验](https://app.wangjingtao.fun/) · [快速启动](#快速启动) · [前端仓库](https://github.com/wjt162286793/integration_project) · [配置与运维](docs/operations.md) · [反馈问题](https://github.com/wjt162286793/fastapi_server/issues)
 
-## 安装与启动
+</div>
 
-在本目录执行：
+## 在线体验
+
+| 体验入口 | 共享测试账号 | 测试密码 |
+| --- | --- | --- |
+| [打开集成平台](https://app.wangjingtao.fun/) | `admin` | `admin123` |
+
+> 仅供技术演示。多人共用同一身份，操作可能互相影响。请勿上传个人文件、提交密钥或填写真实交易信息。自建环境需先注册，线上账号不随代码分发。
+
+在[数据工作台](https://data.wangjingtao.fun/)用无敏感信息的小文件观察分片请求，或在[模拟交易所](https://trade.wangjingtao.fun/)查看行情。演示站只展示应用，交互式 API 文档请在本地打开。
+
+## 从一次请求理解项目
+
+```mermaid
+flowchart LR
+    A["Vue 3 宿主和四个子应用"] --> B["Nginx / Vite 代理"]
+    B --> C["FastAPI"]
+    C --> D["MySQL · 业务记录"]
+    C --> E["Redis · 重放校验与令牌撤销"]
+    C --> F["磁盘 · 分片与成品文件"]
+    C --> G["可选模型服务 · SSE"]
+```
+
+| 场景 | 请求路径 | 源码与设计 |
+| --- | --- | --- |
+| 登录与退出 | `GET /auth/public-key` → `POST /auth/login` → `GET /auth/userInfo` | [凭据校验](app/core/credentials.py) 校验 JWE、请求时间和请求编号。[认证模块](app/core/auth.py) 负责密码哈希和 Bearer 会话 |
+| 大文件上传 | `POST /fileMode/upload-chunk` → `POST /fileMode/complete-upload` | [文件路由](app/api/files.py) 检查归属、片号和总大小，完成后按内容去重 |
+| 数据工作台 | `POST /bigdata/assets/import` | [数据接口](app/api/bigdata.py) 处理资产导入、图表、工作台和模型版本 |
+| 模拟交易 | `/exchange/*` · `WS /pay` | [交易接口](app/api/exchange.py) 与 [WebSocket 入口](app/main.py) 提供行情和模拟订单状态 |
+| AI 对话 | `POST /aisys/` · `POST /assistant/chat` | [AI 路由](app/api/ai.py) 支持流式响应及本地 Markdown 检索，模型调用需要单独配置 |
+| 运维原型 | `/devops/*` | [演示接口](app/devops/) 使用进程内数据，重启后复位，不连接真实构建或部署主机 |
+
+## 快速启动
+
+### 方式一 · 同时运行前后端
+
+Windows PowerShell、Git 和 Docker Desktop（Linux 容器）即可。保留两个仓库的同级目录结构。
+
+```powershell
+git clone https://github.com/wjt162286793/integration_project.git
+git clone https://github.com/wjt162286793/fastapi_server.git
+cd integration_project
+.\start-docker.ps1
+```
+
+打开 [控制台](http://localhost:9100/) 注册本地账号。浏览 [Swagger UI](http://127.0.0.1:8151/docs) 或下载 [OpenAPI 定义](http://127.0.0.1:8151/openapi.json)。Compose 自动初始化独立数据库、Redis 和上传卷。
+
+### 方式二 · 只运行 Python 服务
+
+准备 Python 3.11+ 和 MySQL，创建一个空的 `utf8mb4` 数据库。在本仓库根目录执行以下命令。
 
 ```powershell
 py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
-Copy-Item .env.example .env
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-修改 `.env` 中的 `DATABASE_URL`、`AUTH_TOKEN_SECRET` 和 `JWT_SECRET_KEY`，按需配置 AI 服务，然后启动。`JWT_SECRET_KEY` 必须是至少 32 字节的独立随机值，不能与兼容旧 token 的 `AUTH_TOKEN_SECRET` 共用：
+编辑 `.env`，填写 `DATABASE_URL`，为 `AUTH_TOKEN_SECRET` 和 `JWT_SECRET_KEY` 分别生成独立随机值。可在本机执行两次 `python -c "import secrets; print(secrets.token_urlsafe(48))"`。如设置了 `REDIS_URL`，启动前确认 Redis 可用。本地单进程无 Redis 时可留空，共享登录私钥需要 Redis。
 
 ```powershell
 python -m app.migrate
 python -m app
 ```
 
-启动时会读取 `.env` 的 `HOST` 和 `PORT`，默认端口与 Express 项目一致，为 `8051`。开发模式可运行 `python -m uvicorn app.main:app --host 0.0.0.0 --port 8051 --reload`。API 文档地址为 `http://127.0.0.1:8051/docs`。
+默认端口为 8051。已有数据库请先备份，迁移会记录版本，无需导入历史 SQL。详见[配置与运维手册](docs/operations.md)。
 
-## 数据库
+### 两个快速检查
 
-请先创建 utf8mb4 空数据库并配置 DATABASE_URL。首次启动或升级前执行 python -m app.migrate。迁移会创建认证、交易、文件与业务表，并处理旧库字段和索引，版本记录保存在 integration_migrations 中。重复执行会跳过已应用版本。升级已有数据库前请先备份。无需导入历史全库导出或单独运行 init_exchange.sql。
-
-连接字符串格式：
-
-```text
-mysql+aiomysql://用户名:密码@主机:3306/intergration?charset=utf8mb4
-```
-
-本项目不在源码中保存原 Express 项目的数据库密码。内置演示用户回退默认关闭；仅可在隔离的本地演示环境通过 `AUTH_DEMO_FALLBACK_ENABLED=true` 显式启用，生产环境必须保持关闭并使用数据库中的正式账号。
-
-## 接口迁移
-
-- `GET /`、`/portal`、`/test/*`：健康/示例路由
-- `/auth/*`、`/portal/*`、`/devops/*`：登录与用户信息
-- `/exchange/*`：认证、订单、行情、K 线
-- `/bigdata/*`：图表、资产、字典、工作台、流程/组织图、文件记录
-- `/fileMode/*`：原生上传、分片、完成、下载和健康检查。独立 Tus 协议服务为可选项
-- `POST /aisys/`：受统一认证保护的 SSE 大模型响应
-- `POST /assistant/chat`：本地 Markdown 检索、会话记忆和可选模型工具调用
-- `WS /pay`：支付订单状态轮询
-- `/html/*`、`/stylesheets/*`：原有静态文件
-
-统一认证接口仍返回原有的 `code`、`msg`、`data` 结构，受保护接口使用 `Authorization: Bearer <token>`。`POST /auth/register` 要求 8 至 128 位密码，密码以 Argon2id 哈希存储；已有 PBKDF2 账号在成功登录后逐步升级。`POST /auth/login` 返回 HS256 JWT，默认有效期 12 小时，可由 `JWT_ACCESS_TOKEN_EXPIRES_IN` 配置；迁移期间仍验证旧 HMAC token。
-
-主应用、交易所、大数据与 AI 共用 `intergration_token`，前端请求统一携带 Bearer token。自助注册的应用规则为 `main`、`exchange`、`bigdata`、`aisystem`。按当前原型决策，DevOps 接口只校验登录 token，不单独要求 `devops` scope；因此所有已登录用户都可访问 DevOps 演示接口，不能将当前权限管理页视为生产级 RBAC。
-
-DevOps 模块使用进程内存和静态 seed 数据，服务重启后写入恢复为初始数据；流水线与编排执行返回模拟结果，不会连接真实 Git、构建器或部署主机。它适合展示页面、接口联调与表单配置器，不适合承载生产资源或执行真实部署。
-
-## 登录传输与兼容
-
-五个浏览器应用先请求 GET /auth/public-key 取得 SPKI 公钥和服务端时间，再提交仅含 jwe 字段的 JSON。凭据使用紧凑 JWE，固定 RSA-OAEP-256 与 A256GCM，绑定目标接口、服务端时间和随机请求编号。服务端接受 90 秒内的请求，允许最多 5 秒的时钟偏差。重复或无效请求返回业务码 7010，请重新提交。登录成功后仍沿用现有 Bearer 会话。注册和密码校验使用 Argon2id，成功登录时会根据当前参数更新旧哈希。
-
-- 本地单进程默认生成临时 RSA 私钥。服务重启后旧请求需要重新提交。未启用 Redis 时，进程内记录最多保留 4096 个未清理编号，仅用于本地单进程。
-- 多进程或多副本需要在所有实例配置相同的 AUTH_PRIVATE_KEY_FILE，指向仓库外仅服务可读的 RSA PEM 文件，密钥至少 2048 位。使用相同 Redis 实例和数据库记录一次性编号，确保主机时钟同步。不要将私钥提交到 Git。
-- 现有 API 客户端在 HTTPS 下仍可按原结构提交账号密码，这一兼容路径不提供 JWE 的一次性编号校验。普通 HTTP 接口拒绝原格式。反向代理终止 TLS 时仅信任指定网关提供的协议头。公开环境全站启用 HTTPS，避免登录公钥或页面脚本遭到替换，并保护后续会话。参考 [OWASP 身份验证指南](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)。
-- 本地运行 python -m pytest -q，tests/test_credentials.py 覆盖五个登录或注册接口、重复请求、过期、修改密文和接口绑定。
-
-## 配置
-
-配置项见 `.env.example`。部署环境应使用两个互不相同的随机 `AUTH_TOKEN_SECRET` 与 `JWT_SECRET_KEY`、正确的 MySQL 凭据和明确的 `CORS_ORIGINS`；不要把 `.env` 加入版本控制。AI 接口通过 `AI_BASE_URL`、`AI_API_KEY`、`AI_MODEL` 配置。上传内容保存在 `public/uploadFile`，该目录已加入忽略列表。
-
-## 原生上传与可选 Tus 服务
-
-当前 Bigdata 使用原生分片，每片 5 MiB，开发代理把 /fileMode/ 和去掉 /bigdata-sub-api 前缀后的请求转到 FastAPI 8051。保留 Authorization 请求头，代理单个请求的大小限制应高于分片加 multipart 开销。禁止直接静态暴露存储目录。
-
-同一会话按索引写片，重复上传相同字节会确认成功，片号冲突或缺片拒绝完成。完成时需传 upload_id 和 total_size。旧版未完成的 .part 文件请重新选择后上传。原有已登记的完整文件仍使用原路径下载。
-
-可选 tusd 服务通过 scripts/run_tusd.ps1 或 scripts/run_tusd.sh 启动。若接入 Tus 客户端，单独将 /tus/ 映射至 8052 并使 TUSD_BASE_PATH 与其一致，存储目录与 FastAPI 保持一致。保留 pre-create 鉴权和服务器分配的上传编号，在网关对每次请求校验登录和上传归属。不要将上述原生分片路由转到 8052。
-
-## 兼容性
-
-取消模拟订单使用 POST /exchange/pay/cancelOrder?id=订单编号。画布详情包含 revision，保存时携带原版本，复制时传 target_revision，冲突时返回业务码 409。资产批量导入使用 POST /bigdata/assets/import，提交 JSON 数组，每批最多 1000 条。业务输入错误与记录不存在分别使用 422 和 404，登录态失效仍使用 7001 和 7002。
-
-## 测试
+另开 PowerShell 窗口。Docker 使用 8151，直接运行 Python 时改为 8051。
 
 ```powershell
-python -m pytest -q
+$base = 'http://127.0.0.1:8151'
+(Invoke-RestMethod "$base/auth/public-key").spki.Length
+Invoke-RestMethod "$base/fileMode/health"
 ```
 
-测试无需连接 MySQL；需要验证业务数据接口时，请先配置并启动 MySQL。
+第一条应打印大于零的公钥长度，第二条返回 `status` 和 `maxSize`（字节）。这两项只检查入口和配置。要验证数据库写入，请在本地前端注册并上传测试文件。
+
+## 联调时容易忽略的细节
+
+1. **登录**。浏览器使用[前端加密模块](https://github.com/wjt162286793/integration_project/blob/main/shared/credentials.ts)封装凭据。后续请求携带 `Authorization: Bearer <token>`。HTTP 200 仍需检查业务 `code`，7001、7002 表示认证异常，7010 时应重新生成请求。
+2. **上传**。客户端用 `multipart/form-data` 逐片发送 `upload_id`、`chunk_index`、`total_chunks`、`filename` 和 `chunk`，索引从 0 开始。当前前端每片 2 MiB。重试要沿用原编号和字节，完成时提交含 `upload_id` 和 `total_size` 的 JSON。代理要为表单开销预留空间。
+3. **反向代理**。前端的 `/mainapi` 等前缀由网关处理。直接请求 FastAPI 时使用上表路径。SSE 关闭代理缓冲，WebSocket 保留协议升级头。
+4. **演示边界**。DevOps 仅校验登录状态，权限页面不能保护生产资源。数据库和文件卷里的真实写入会持久化。公开演示请隔离数据、限制写入和模型用量，保持 `AUTH_DEMO_FALLBACK_ENABLED=false`。
+
+## 开发与测试
+
+在已安装开发依赖的虚拟环境执行 `python -m pytest -q`。从[登录凭据测试](tests/test_credentials.py)、[接口权限测试](tests/test_api_access.py)和[回归用例](tests/test_regressions.py)开始阅读。提交 [Issue](https://github.com/wjt162286793/fastapi_server/issues) 时附上运行方式、路径、HTTP 状态及脱敏后的业务码，切勿附上令牌或私钥。
