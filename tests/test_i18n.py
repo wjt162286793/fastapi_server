@@ -1,5 +1,8 @@
+import secrets
+
 from fastapi.testclient import TestClient
 
+from app.config import settings
 from app.i18n import (
     prefers_english,
     translate_json_body,
@@ -60,7 +63,13 @@ def test_devops_success_and_failure_messages_are_localized_without_touching_data
     assert translate_message("已回滚到 v12") == "Rolled back to v12"
 
 
-def test_auth_validation_response_follows_accept_language():
+def test_auth_validation_response_follows_accept_language(monkeypatch, tmp_path):
+    # TestClient runs the app lifespan, including on a read-only CI checkout.
+    monkeypatch.setattr(settings, "jwt_secret_key", secrets.token_hex(32))
+    monkeypatch.setattr(settings, "upload_dir", tmp_path / "uploads")
+    monkeypatch.setattr(settings, "redis_url", "")
+    monkeypatch.setattr(settings, "auth_private_key_file", None)
+
     with TestClient(app, base_url="https://testserver") as client:
         chinese = client.post("/auth/login", json={})
         english = client.post(
